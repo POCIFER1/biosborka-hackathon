@@ -1,0 +1,175 @@
+import os
+from secrets import compare_digest
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from backend.app.db import Issue, Job, Project, SourceFile
+from backend.app.domain import Problem
+from backend.app.intake import Intake, require_project
+from backend.app.storage import LocalStorage
+
+
+class ProjectInput(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    config: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ProjectOutput(ProjectInput):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    status: str
+
+
+class SourceOutput(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    project_id: UUID
+    original_name: str
+    version: int
+    size: int
+    sha256: str
+    media_type: str
+    parse_status: str
+
+
+class RunInput(BaseModel):
+    source_ids: Annotated[list[UUID], Field(min_length=1, max_length=1000)] | None = None
+
+
+class RunOutput(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    project_id: UUID
+    stage: str
+    implementation: str
+    status: str
+    attempts: int
+    input_hash: str
+    config_hash: str
+    result: dict | None
+    error: dict | None
+
+
+class BodyLimit:
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_bytes + 64 * 1024 if scope["path"].endswith("/files") else 128 * 1024
+        detail = Problem("REQUEST_TOO_LARGE", "Request exceeds the size limit", 413).detail()
+        length = Request(scope).headers.get("content-length", "")
+        if length.isdecimal() and (len(length) > 20 or int(length) > limit):
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+            return
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise HTTPException(status_code=413, detail=detail)
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+def create_app(sessions: sessionmaker, storage: LocalStorage, token: str) -> FastAPI:
+    if not token or not token.isascii():
+        raise ValueError("CHIMRAR_API_TOKEN must be a nonempty ASCII token")
+
+    def auth(credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))
+    ]):
+        if credentials is None or not compare_digest(credentials.credentials.encode(), token.encode()):
+            raise Problem("FORBIDDEN", "Valid local API token required", 403)
+
+    app = FastAPI(title="ХимРар", version="0.1.0", dependencies=[Depends(auth)])
+    app.add_middleware(BodyLimit, max_bytes=storage.max_bytes)
+    intake = Intake(sessions, storage)
+
+    @app.exception_handler(Problem)
+    async def handle_problem(request: Request, exc: Problem):
+        return JSONResponse({"detail": exc.detail()}, status_code=exc.status)
+
+    @app.post("/projects", status_code=201, response_model=ProjectOutput)
+    def create_project(body: ProjectInput):
+        if not body.name.isprintable():
+            raise Problem("INVALID_PROJECT_NAME", "Project name contains invalid characters")
+        with sessions.begin() as db:
+            project = Project(name=body.name, config=body.model_dump(mode="json")["config"])
+            db.add(project)
+            db.flush()
+            return project
+
+    @app.post("/projects/{project_id}/files", status_code=201, response_model=SourceOutput)
+    def upload(project_id: UUID, file: Annotated[UploadFile, File()], response: Response):
+        source, created = intake.register(project_id, file.filename or "", file.file)
+        if not created:
+            response.status_code = 200
+        return source
+
+    @app.get("/projects/{project_id}/files", response_model=list[SourceOutput])
+    def files(project_id: UUID):
+        with sessions() as db:
+            require_project(db, project_id)
+            return list(db.scalars(select(SourceFile).filter_by(
+                project_id=project_id
+            ).order_by(SourceFile.original_name, SourceFile.version)))
+
+    @app.post("/projects/{project_id}/runs", status_code=202, response_model=RunOutput)
+    def enqueue(project_id: UUID, body: RunInput, response: Response):
+        job = intake.enqueue(project_id, body.source_ids)
+        if job.status in {"SUCCEEDED", "FAILED"}:
+            response.status_code = 200
+        return job
+
+    @app.get("/runs/{run_id}", response_model=RunOutput)
+    def run(run_id: UUID):
+        with sessions() as db:
+            job = db.get(Job, run_id)
+            if job is None:
+                raise Problem("RUN_NOT_FOUND", "Run does not exist", 404)
+            return job
+
+    @app.get("/projects/{project_id}/issues")
+    def issues(project_id: UUID):
+        with sessions() as db:
+            require_project(db, project_id)
+            uploads = db.scalars(select(Issue).filter_by(project_id=project_id).order_by(
+                Issue.created_at, Issue.id,
+            ))
+            result = [
+                {"id": item.id, "stage": "intake", "code": item.code,
+                 "message": item.message, "original_name": item.original_name}
+                for item in uploads
+            ]
+            failures = db.scalars(select(Job).filter_by(
+                project_id=project_id, status="FAILED"
+            ).order_by(Job.created_at, Job.id))
+            result.extend({"run_id": job.id, **job.error} for job in failures)
+            return result
+
+    return app
+
+
+def app_factory() -> FastAPI:
+    from backend.app.runtime import runtime
+
+    sessions, storage = runtime()
+    return create_app(sessions, storage, os.environ["CHIMRAR_API_TOKEN"])
