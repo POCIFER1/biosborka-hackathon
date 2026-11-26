@@ -12,7 +12,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api import create_app
-from backend.app.db import Job, SourceFile
+from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
+from backend.app.parsing import ParseWorker
 from backend.app.storage import LocalStorage
 from backend.app.worker import Worker
 
@@ -148,3 +149,66 @@ def test_bad_original_fails_run_without_publication(setup):
     assert result["error"]["code"] == "CHECKSUM_MISMATCH"
     assert not worker.run_once()
     assert client.get(f"/projects/{pid}/issues").json()[0]["run_id"] == job["id"]
+
+
+def test_parse_pinned_original_and_publish_evidence_once(setup):
+    client, sessions, storage = setup
+    pid = project(client)
+    source = upload(client, pid, content=b"Report\nCode;Readout;Unit\n0001;<0,025;uM\n").json()
+    intake = enqueue(client, pid, source_ids=[source["id"]])
+    start = f"/runs/{intake['id']}/parse"
+    config = {"defaults": {"table": {"header_row": 2, "decimal_separator": ",",
+                                     "namespace": "assay", "target_unit": "nM",
+                                     "columns": {"id": "Code", "value": "Readout",
+                                                 "unit": "Unit"}}}}
+    assert client.post(start, json=config).status_code == 409
+    assert Worker(sessions, storage).run_once()
+    replacement = upload(client, pid, content=b"Code;Readout;Unit\n0002;2;nM\n").json()
+    response = client.post(start, json=config)
+    assert response.status_code == 202, response.text
+    run = response.json()
+    assert client.post(start, json=config).json()["id"] == run["id"]
+    run_url = f"/runs/{run['id']}"
+    assert client.get(f"{run_url}/records").status_code == 409
+    worker = ParseWorker(sessions, storage)
+    stale = worker.claim()
+    with sessions.begin() as db:
+        db.execute(update(Job).where(Job.id == stale.job_id).values(
+            lease_until=func.clock_timestamp() - timedelta(seconds=1),
+        ))
+    assert worker.run_once()
+    assert not worker.finish(stale, {}, publish=lambda _: pytest.fail("stale publication"))
+    final = client.get(run_url).json()
+    assert final["status"] == "SUCCEEDED" and final["attempts"] == 2
+    assert final["result"]["sources"] == [{"source_id": source["id"], "status": "PARSED",
+                                           "record_count": 1, "records_with_issues": 0}]
+    records = client.get(f"{run_url}/records").json()
+    assert len(records) == 1
+    record = records[0]
+    assert record["normalized_payload"]["identifier"]["value"] == "0001"
+    assert record["normalized_payload"]["measurement"]["qualifier"] == "<"
+    assert record["evidence"]["locator"]["line_start"] == 3
+    assert client.get(f"{run_url}/records", params={"source_id": replacement["id"]}).json() == []
+    assert client.get(f"{run_url}/records", params={"issues_only": True}).json() == []
+    assert client.post(start, json=config).json() == final
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Evidence)) == 1
+        assert db.scalar(select(func.count()).select_from(ExtractedRecord)) == 1
+        assert db.get(SourceFile, UUID(source["id"])).parse_status == "PARSED"
+        assert db.get(SourceFile, UUID(replacement["id"])).parse_status == "PENDING"
+
+
+def test_parse_publishes_diagnostics_for_unresolved_column(setup):
+    client, sessions, storage = setup
+    pid = project(client)
+    source = upload(client, pid).json()
+    intake = enqueue(client, pid)
+    assert Worker(sessions, storage).run_once()
+    run = client.post(f"/runs/{intake['id']}/parse", json={
+        "defaults": {"table": {"columns": {"id": "unknown"}}},
+    }).json()
+    assert ParseWorker(sessions, storage).run_once()
+    records = client.get(f"/runs/{run['id']}/records", params={"issues_only": True}).json()
+    assert [r["issues"] for r in records] == [["UNRESOLVED_COLUMN"], ["UNRESOLVED_COLUMN"]]
+    with sessions() as db:
+        assert db.get(SourceFile, UUID(source["id"])).parse_status == "PARTIAL"

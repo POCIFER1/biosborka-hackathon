@@ -3,7 +3,7 @@ from secrets import compare_digest
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
@@ -11,9 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from backend.app.db import Issue, Job, Project, SourceFile
+from backend.app.db import ExtractedRecord, Issue, Job, Project, SourceFile
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
+from backend.app.parsing import enqueue_parse, record_output, record_query, require_parse_run
+from backend.app.parsing_types import ParseSettings
 from backend.app.storage import LocalStorage
 
 
@@ -89,7 +91,10 @@ class BodyLimit:
         await self.app(scope, limited_receive, send)
 
 
-def create_app(sessions: sessionmaker, storage: LocalStorage, token: str) -> FastAPI:
+def create_app(
+    sessions: sessionmaker, storage: LocalStorage, token: str, *,
+    extractor_version: str | None = None,
+) -> FastAPI:
     if not token or not token.isascii():
         raise ValueError("CHIMRAR_API_TOKEN must be a nonempty ASCII token")
 
@@ -147,6 +152,37 @@ def create_app(sessions: sessionmaker, storage: LocalStorage, token: str) -> Fas
                 raise Problem("RUN_NOT_FOUND", "Run does not exist", 404)
             return job
 
+    @app.post("/runs/{run_id}/parse", status_code=202, response_model=RunOutput)
+    def parse(run_id: UUID, response: Response, body: ParseSettings | None = None):
+        with sessions.begin() as db:
+            job = enqueue_parse(db, run_id, body, extractor_version)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get("/runs/{run_id}/records")
+    def records(
+        run_id: UUID,
+        source_id: UUID | None = None,
+        issues_only: bool = False,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ):
+        with sessions() as db:
+            job = require_parse_run(db, run_id)
+            if job.status != "SUCCEEDED":
+                raise Problem("PARSE_NOT_PUBLISHED", "Parse results are unavailable", 409,
+                              stage="parse")
+            query = record_query().where(
+                ExtractedRecord.run_id == run_id, ExtractedRecord.project_id == job.project_id,
+            )
+            if source_id is not None:
+                query = query.where(ExtractedRecord.source_file_id == source_id)
+            if issues_only:
+                query = query.where(ExtractedRecord.status != "EXTRACTED")
+            query = query.order_by(ExtractedRecord.source_file_id, ExtractedRecord.ordinal)
+            return [record_output(*row) for row in db.execute(query.offset(offset).limit(limit))]
+
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):
         with sessions() as db:
@@ -169,7 +205,10 @@ def create_app(sessions: sessionmaker, storage: LocalStorage, token: str) -> Fas
 
 
 def app_factory() -> FastAPI:
+    from backend.app.local_llm import configured_extractor
     from backend.app.runtime import runtime
 
     sessions, storage = runtime()
-    return create_app(sessions, storage, os.environ["CHIMRAR_API_TOKEN"])
+    extractor = configured_extractor()
+    return create_app(sessions, storage, os.environ["CHIMRAR_API_TOKEN"],
+                      extractor_version=extractor.version if extractor else None)

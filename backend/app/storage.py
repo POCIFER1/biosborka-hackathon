@@ -55,16 +55,28 @@ class LocalStorage:
                 os.close(fd)
         return key
 
-    def verify(self, key: str, sha256: str, size: int) -> None:
+    @contextmanager
+    def _open_original(self, key: str, sha256: str, size: int):
         if key != sha256 or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
             raise Problem("INVALID_STORAGE_KEY", "Invalid storage key", 500)
         try:
             with (self.root / key).open("rb") as original:
                 if os.fstat(original.fileno()).st_size != size:
                     raise Problem("CHECKSUM_MISMATCH", "Original size differs", 500)
-                if hashlib.file_digest(original, "sha256").hexdigest() != sha256:
-                    raise Problem("CHECKSUM_MISMATCH", "Original checksum differs", 500)
+                yield original
         except FileNotFoundError as exc:
             raise Problem("ORIGINAL_MISSING", "Original is missing", 500) from exc
         except OSError as exc:
             raise Problem("STORAGE_UNAVAILABLE", "Original cannot be read", 503) from exc
+
+    def verify(self, key: str, sha256: str, size: int) -> None:
+        with self._open_original(key, sha256, size) as original:
+            if hashlib.file_digest(original, "sha256").hexdigest() != sha256:
+                raise Problem("CHECKSUM_MISMATCH", "Original checksum differs", 500)
+
+    def read(self, key: str, sha256: str, size: int) -> bytes:
+        with self._open_original(key, sha256, size) as original:
+            content = original.read(size + 1)
+            if len(content) != size or hashlib.sha256(content).hexdigest() != sha256:
+                raise Problem("CHECKSUM_MISMATCH", "Original checksum differs", 500)
+            return content

@@ -49,6 +49,7 @@ class Evidence(Base):
         ForeignKeyConstraint(
             ["project_id", "source_file_id"], ["source_files.project_id", "source_files.id"]
         ),
+        UniqueConstraint("project_id", "source_file_id", "id", name="uq_evidence_scope"),
         Index("ix_evidence_project_source", "project_id", "source_file_id"),
     )
 
@@ -75,6 +76,7 @@ class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         UniqueConstraint("project_id", "stage", "input_hash", "config_hash", "implementation"),
+        UniqueConstraint("project_id", "id", name="uq_jobs_scope"),
         CheckConstraint("attempts >= 0"),
         CheckConstraint("status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED')"),
         CheckConstraint("(status = 'RUNNING') = (lease_until IS NOT NULL)"),
@@ -95,3 +97,29 @@ class Job(Base):
     result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     error: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ExtractedRecord(Base):
+    __tablename__ = "extracted_records"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "run_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "source_file_id", "evidence_id"],
+            ["evidence.project_id", "evidence.source_file_id", "evidence.id"],
+        ),
+        UniqueConstraint("run_id", "source_file_id", "ordinal"),
+        CheckConstraint("ordinal > 0"),
+        CheckConstraint("status IN ('EXTRACTED', 'AMBIGUOUS', 'MISSING')"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    source_file_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+    evidence_id: Mapped[UUID] = mapped_column(Uuid)
+    ordinal: Mapped[int] = mapped_column(Integer)
+    record_type: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(30))
+    issues: Mapped[list[str]] = mapped_column(JSON)
+    raw_payload: Mapped[dict] = mapped_column(JSON)
+    normalized_payload: Mapped[dict] = mapped_column(JSON)

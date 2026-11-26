@@ -58,8 +58,7 @@ def check_csv(document: str) -> None:
     for delimiter in (",", ";", "\t"):
         try:
             rows = csv.reader(io.StringIO(document, newline=""), delimiter=delimiter, strict=True)
-            header = next((row for row in rows if any(value.strip() for value in row)), [])
-            if len(header) >= 2:
+            if any(len(row) >= 2 for row in rows):
                 for _ in rows:
                     pass
                 return

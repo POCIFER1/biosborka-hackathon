@@ -1,0 +1,187 @@
+from collections.abc import Iterator
+from pathlib import PurePosixPath
+from time import monotonic
+from uuid import UUID, uuid4
+
+from pydantic import JsonValue, ValidationError
+from sqlalchemy import and_, insert, select, update
+from sqlalchemy.orm import Session
+
+from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
+from backend.app.domain import Problem
+from backend.app.intake import STAGE as INTAKE_STAGE
+from backend.app.intake import digest, require_project
+from backend.app.parse_documents import PROMPT_VERSION, LLMPort, decode, parse_document
+from backend.app.parse_structures import parse_sdf
+from backend.app.parse_tables import parse_csv, parse_xlsx
+from backend.app.parsing_types import FileSettings, ParseSettings, Record, diagnostic
+from backend.app.worker import Worker
+
+STAGE = "parse"
+IMPLEMENTATION = "parse-v1"
+
+
+def parse_original(
+    blob: bytes, name: str, config: FileSettings, llm: LLMPort | None = None,
+) -> Iterator[Record]:
+    suffix = PurePosixPath(name).suffix.lower()
+    try:
+        if suffix == ".csv":
+            yield from parse_csv(decode(blob), config.table)
+        elif suffix == ".sdf":
+            yield from parse_sdf(decode(blob), config)
+        elif suffix == ".xlsx":
+            yield from parse_xlsx(blob, config)
+        elif suffix in {".txt", ".docx", ".pdf"}:
+            yield from parse_document(blob, suffix, config.extract_facts, llm)
+        else:
+            yield diagnostic("UNSUPPORTED_PARSE_FORMAT", {})
+    except UnicodeError:
+        yield diagnostic("INVALID_TEXT_ENCODING", {})
+
+
+def require_parse_run(db: Session, run_id: UUID) -> Job:
+    job = db.get(Job, run_id)
+    if job is None or job.stage != STAGE:
+        raise Problem("PARSE_RUN_NOT_FOUND", "Parse run does not exist", 404, stage=STAGE)
+    return job
+
+
+def enqueue_parse(
+    db: Session, intake_id: UUID, config: ParseSettings | None, extractor_version: str | None,
+) -> Job:
+    intake = db.get(Job, intake_id)
+    if intake is None or intake.stage != INTAKE_STAGE:
+        raise Problem("INTAKE_RUN_NOT_FOUND", "Intake run does not exist", 404, stage=STAGE)
+    require_project(db, intake.project_id, lock=True)
+    if intake.status != "SUCCEEDED":
+        raise Problem("INTAKE_NOT_VERIFIED", "Intake must succeed before parsing", 409, stage=STAGE)
+    try:
+        if config is None:
+            config = ParseSettings.model_validate(intake.config.get("parsing", {}))
+    except ValidationError:
+        raise Problem(
+            "INVALID_PARSE_CONFIG", "Invalid project parsing settings", stage=STAGE,
+        ) from None
+    using_extractor = config.defaults.extract_facts or any(
+        settings.extract_facts for settings in config.files.values()
+    )
+    settings = {"settings": config.model_dump(mode="json"),
+                "extractor_version": extractor_version if using_extractor else None,
+                "prompt_version": PROMPT_VERSION if using_extractor else None}
+    key = dict(project_id=intake.project_id, stage=STAGE, implementation=IMPLEMENTATION,
+               input_hash=intake.input_hash, config_hash=digest(settings))
+    job = db.scalar(select(Job).filter_by(**key))
+    if job is None:
+        job = Job(**key, inputs=intake.inputs, config=settings)
+        db.add(job)
+        db.flush()
+    return job
+
+
+class ParseWorker(Worker):
+    stage = STAGE
+    implementation = IMPLEMENTATION
+
+    def __init__(self, sessions, storage, *, llm: LLMPort | None = None, **options):
+        super().__init__(sessions, storage, **options)
+        self.llm = llm
+
+    def run_once(self) -> bool:
+        attempt = self.claim()
+        if attempt is None:
+            return False
+        parsed = []
+        try:
+            config = ParseSettings.model_validate(attempt.config["settings"])
+            expected = attempt.config["extractor_version"]
+            llm = self.llm if expected is not None else None
+            if expected is not None and (llm is None or llm.version != expected):
+                raise Problem("EXTRACTOR_VERSION_UNAVAILABLE", "Requested extractor is unavailable",
+                              503, stage=STAGE)
+            with self.sessions() as db:
+                ids = [UUID(item["id"]) for item in attempt.inputs]
+                names = dict(db.execute(select(SourceFile.id, SourceFile.original_name).where(
+                    SourceFile.project_id == attempt.project_id, SourceFile.id.in_(ids),
+                )).all())
+            if len(names) != len(ids):
+                raise Problem("SOURCE_NOT_FOUND", "Verified source unavailable", 500, stage=STAGE)
+            for original, source_id in zip(attempt.inputs, ids, strict=True):
+                if not self.renew(attempt):
+                    return True
+                name = names[source_id]
+                content = self.storage.read(original["storage_key"], original["sha256"],
+                                            original["size"])
+                records = []
+                renew_at = monotonic() + self.lease.total_seconds() / 4
+                for record in parse_original(
+                    content, name, config.files.get(name, config.defaults), llm,
+                ):
+                    records.append(record)
+                    if monotonic() >= renew_at:
+                        if not self.renew(attempt):
+                            return True
+                        renew_at = monotonic() + self.lease.total_seconds() / 4
+                parsed.append((source_id, records))
+        except Problem as exc:
+            self.finish(attempt, None, Problem(exc.code, str(exc), exc.status, stage=STAGE))
+            return True
+        except Exception:
+            # Avoid copying document contents from parser or provider exceptions into logs.
+            self.finish(attempt, None, Problem("PARSER_FAILURE", "Parser failed", 503, stage=STAGE))
+            return True
+        if not self.renew(attempt):
+            return True
+        sources = []
+        for source_id, records in parsed:
+            count = sum(bool(record.issues) for record in records)
+            valid = sum(record.kind != "diagnostic" for record in records)
+            status = "FAILED" if not valid else ("PARTIAL" if count else "PARSED")
+            sources.append({"source_id": str(source_id), "status": status,
+                            "record_count": len(records), "records_with_issues": count})
+
+        def publish(db):
+            for (source_id, records), source in zip(parsed, sources, strict=True):
+                evidence = []
+                extracted = []
+                for ordinal, record in enumerate(records, 1):
+                    ref = uuid4()
+                    scope = {"project_id": attempt.project_id, "source_file_id": source_id}
+                    evidence.append(dict(**scope, id=ref, locator=record.locator,
+                                         raw_excerpt=record.excerpt.replace("\0", "\u2400"),
+                                         extractor_version=IMPLEMENTATION))
+                    extracted.append(dict(
+                        **scope, run_id=attempt.job_id, evidence_id=ref, ordinal=ordinal,
+                        record_type=record.kind, status=record.status, issues=list(record.issues),
+                        raw_payload=record.raw, normalized_payload=record.normalized,
+                    ))
+                if evidence:
+                    db.execute(insert(Evidence), evidence)
+                    db.execute(insert(ExtractedRecord), extracted)
+                db.execute(update(SourceFile).where(
+                    SourceFile.id == source_id, SourceFile.project_id == attempt.project_id,
+                ).values(parse_status=source["status"]))
+
+        # Lock/update the fenced job first. Results, evidence and statuses commit together.
+        self.finish(attempt, {"sources": sources}, publish=publish)
+        return True
+
+
+def record_query():
+    return select(ExtractedRecord, Evidence).join(Evidence, and_(
+        Evidence.id == ExtractedRecord.evidence_id,
+        Evidence.project_id == ExtractedRecord.project_id,
+        Evidence.source_file_id == ExtractedRecord.source_file_id,
+    ))
+
+
+def record_output(record: ExtractedRecord, evidence: Evidence) -> dict[str, JsonValue]:
+    return {
+        "id": str(record.id), "source_id": str(record.source_file_id), "ordinal": record.ordinal,
+        "record_type": record.record_type, "status": record.status, "issues": record.issues,
+        "raw_payload": record.raw_payload, "normalized_payload": record.normalized_payload,
+        "evidence": {"id": str(evidence.id), "locator": evidence.locator,
+                     "raw_excerpt": evidence.raw_excerpt,
+                     "extractor_version": evidence.extractor_version},
+    }
+

@@ -1,12 +1,13 @@
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.db import Job
 from backend.app.domain import Problem, StoragePort
@@ -20,9 +21,14 @@ class Attempt:
     job_id: UUID
     number: int
     inputs: list[dict]
+    project_id: UUID
+    config: dict
 
 
 class Worker:
+    stage = STAGE
+    implementation = IMPLEMENTATION
+
     def __init__(
         self, sessions: sessionmaker, storage: StoragePort, *,
         lease: timedelta = timedelta(minutes=2), max_attempts: int = 3,
@@ -39,19 +45,21 @@ class Worker:
                 and_(Job.status == "RUNNING", Job.lease_until <= func.clock_timestamp()),
             )
             job = db.scalar(select(Job).where(
-                Job.stage == STAGE, Job.implementation == IMPLEMENTATION, eligible
+                Job.stage == self.stage, Job.implementation == self.implementation, eligible
             ).order_by(Job.created_at, Job.id).limit(1).with_for_update(skip_locked=True))
             if job is None:
                 return None
             if job.attempts >= self.max_attempts:
                 job.status = "FAILED"
                 job.lease_until = None
-                job.error = Problem("ATTEMPTS_EXHAUSTED", "Worker lease expired").detail()
+                job.error = Problem(
+                    "ATTEMPTS_EXHAUSTED", "Worker lease expired", stage=self.stage,
+                ).detail()
                 return None
             job.status = "RUNNING"
             job.attempts += 1
             job.lease_until = db.scalar(select(func.clock_timestamp())) + self.lease
-            return Attempt(job.id, job.attempts, job.inputs)
+            return Attempt(job.id, job.attempts, job.inputs, job.project_id, job.config)
 
     def active(self, attempt: Attempt):
         return (
@@ -66,7 +74,10 @@ class Worker:
             ))
             return updated.rowcount == 1
 
-    def finish(self, attempt: Attempt, result: dict | None, error: Problem | None = None) -> bool:
+    def finish(
+        self, attempt: Attempt, result: dict | None, error: Problem | None = None,
+        *, publish: Callable[[Session], None] | None = None,
+    ) -> bool:
         status = "SUCCEEDED"
         if error is not None:
             status = "QUEUED" if error.status == 503 and attempt.number < self.max_attempts else "FAILED"
@@ -74,7 +85,11 @@ class Worker:
             updated = db.execute(update(Job).where(*self.active(attempt)).values(
                 status=status, result=result, error=error.detail() if error else None, lease_until=None,
             ))
-            return updated.rowcount == 1
+            if updated.rowcount != 1:
+                return False
+            if publish is not None:
+                publish(db)
+            return True
 
     def run_once(self) -> bool:
         attempt = self.claim()
@@ -96,17 +111,22 @@ class Worker:
 
 
 def main() -> None:
+    from backend.app.local_llm import configured_extractor
+    from backend.app.parsing import ParseWorker
     from backend.app.runtime import runtime
 
     logging.basicConfig(level=logging.INFO)
     sessions, storage = runtime()
-    worker = Worker(sessions, storage)
+    workers = (Worker(sessions, storage), ParseWorker(
+        sessions, storage, llm=configured_extractor(),
+    ))
     while True:
         try:
-            if worker.run_once():
+            worked = [worker.run_once() for worker in workers]
+            if any(worked):
                 continue
         except Exception:
-            logger.error("Intake worker iteration failed")
+            logger.error("Worker iteration failed")
         time.sleep(float(os.environ.get("CHIMRAR_POLL_SECONDS", "1")))
 
 
