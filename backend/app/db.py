@@ -190,3 +190,36 @@ class MatchReview(Base):
     rationale: Mapped[str] = mapped_column(Text)
     citations: Mapped[list[dict]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DatasetRevision(Base):
+    __tablename__ = "dataset_revisions"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "match_run_id"], ["jobs.project_id", "jobs.id"]),
+        UniqueConstraint("project_id", "id", name="uq_dataset_scope"),
+        UniqueConstraint("project_id", "input_hash", name="uq_dataset_input"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    match_run_id: Mapped[UUID] = mapped_column(Uuid)
+    input_hash: Mapped[str] = mapped_column(String(64))
+    config_hash: Mapped[str] = mapped_column(String(64))
+    manifest: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ChemicalAnalysis(Base):
+    __tablename__ = "chemical_analyses"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "dataset_revision_id"], ["dataset_revisions.project_id", "dataset_revisions.id"],
+        ),
+        Index("ix_chemical_analyses_project", "project_id", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
+    payload: Mapped[dict] = mapped_column(JSON)

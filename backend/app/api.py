@@ -12,7 +12,12 @@ from sqlalchemy.orm import sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.app import context_review as review
-from backend.app.db import ExtractedRecord, Issue, Job, MatchDecision, Project, SourceFile
+from backend.app.chemical_analysis import enqueue_analysis
+from backend.app.chemical_types import AnalysisSettings
+from backend.app.db import (
+    ChemicalAnalysis, DatasetRevision, ExtractedRecord, Issue, Job, MatchDecision, Project,
+    SourceFile,
+)
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
 from backend.app.matching import STAGE as MATCH_STAGE
@@ -263,6 +268,48 @@ def create_app(
             case = review.decision_for(db, job, decision_id)
             entry = review.save_review(db, job, case, body)
             return review.review_output(entry)
+
+    @app.post("/projects/{project_id}/match-runs/{run_id}/analyze",
+              status_code=202, response_model=RunOutput)
+    def analyze(project_id: UUID, run_id: UUID, response: Response,
+                body: AnalysisSettings | None = None):
+        with sessions.begin() as db:
+            job = enqueue_analysis(db, project_id, run_id, body)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get("/projects/{project_id}/analyses")
+    def analyses(
+        project_id: UUID,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        with sessions() as db:
+            require_project(db, project_id)
+            rows = db.execute(select(Job.id, Job.result, Job.created_at).join(
+                ChemicalAnalysis, ChemicalAnalysis.id == Job.id,
+            ).where(Job.project_id == project_id).order_by(
+                Job.created_at.desc(), Job.id,
+            ).offset(offset).limit(limit))
+            return [{"id": key, "created_at": created, **result} for key, result, created in rows]
+
+    @app.get("/projects/{project_id}/analyses/{analysis_id}")
+    def analysis(project_id: UUID, analysis_id: UUID):
+        with sessions() as db:
+            item = db.scalar(select(ChemicalAnalysis).filter_by(id=analysis_id, project_id=project_id))
+            if item is None:
+                raise Problem("ANALYSIS_NOT_FOUND", "Published chemical analysis does not exist", 404)
+            return {"id": item.id, "dataset_revision_id": item.dataset_revision_id, **item.payload}
+
+    @app.get("/projects/{project_id}/dataset-revisions/{revision_id}")
+    def dataset_revision(project_id: UUID, revision_id: UUID):
+        with sessions() as db:
+            item = db.scalar(select(DatasetRevision).filter_by(id=revision_id, project_id=project_id))
+            if item is None:
+                raise Problem("DATASET_NOT_FOUND", "Dataset revision does not exist", 404)
+            return {"id": item.id, "input_hash": item.input_hash,
+                    "config_hash": item.config_hash, "manifest": item.manifest}
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

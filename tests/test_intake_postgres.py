@@ -12,6 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api import create_app
+from backend.app.chemical_analysis import AnalysisWorker
 from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
 from backend.app.matching import MatchWorker
 from backend.app.parsing import ParseWorker
@@ -351,6 +352,18 @@ def test_context_review_search_approval_history_and_conflicts(setup):
         response.text for response in attempts
     ]
     assert client.get(base, params={"status": "CONFIRMED_EXPERT"}).json()[0]["id"] == cases["X"]["id"]
+    analyze = f"/projects/{pid}/match-runs/{run}/analyze"
+    analysis_settings = {"series": [{
+        "name": "Reviewed series", "compound_ids": [target["id"]],
+        "core_smarts": "CC[*:1]", "reviewer_id": "chemist", "rationale": "Verified series",
+    }]}
+    started = client.post(analyze, json=analysis_settings)
+    assert started.status_code == 202, started.text
+    old_id = started.json()["id"]
+    assert client.post(analyze, json=analysis_settings).json()["id"] == old_id
+    wrong_scope = analyze.replace(pid, project(client))
+    assert client.post(wrong_scope, json=analysis_settings).status_code == 404
+
     reopen = {"expected_version": 1, "status": "AMBIGUOUS", "reviewer_id": "chemist",
               "rationale": "Awaiting the original laboratory log"}
     assert client.post(url, json=reopen).status_code == 201
@@ -363,6 +376,27 @@ def test_context_review_search_approval_history_and_conflicts(setup):
     ]
     assert {item["id"] for item in final["review_records"]} == {target["id"], document["id"]}
     assert client.get(f"/projects/{pid}/matches", params={"run_id": run}).json() == matches
+    latest = client.post(analyze, json=analysis_settings)
+    assert latest.status_code == 202, latest.text
+    new_id = latest.json()["id"]
+    assert new_id != old_id
+    worker = AnalysisWorker(sessions, storage)
+    assert worker.run_once() and worker.run_once() and not worker.run_once()
+    publications = f"/projects/{pid}/analyses"
+    before = client.get(f"{publications}/{old_id}").json()
+    after = client.get(f"{publications}/{new_id}").json()
+    assert before["dataset_revision_id"] != after["dataset_revision_id"]
+    first, = before["series"]
+    assert first["r_group_matrix"][0]["roundtrip_verified"]
+    observed, = first["sar"]["matrix"]
+    assert observed["raw_value"] == "5"
+    assert observed["review_version"] == 1
+    assert after["series"][0]["sar"]["matrix"] == []
+    assert {item["id"] for item in client.get(publications).json()} == {old_id, new_id}
+    manifest = client.get(
+        f"/projects/{pid}/dataset-revisions/{before['dataset_revision_id']}",
+    ).json()["manifest"]
+    assert len(manifest["compounds"]) == 2
 
     alias_cases = [item for item in queue if item["relation_type"] == "ALIAS_OF"]
     responses = []

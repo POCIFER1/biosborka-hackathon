@@ -111,6 +111,7 @@ class Worker:
 
 
 def main() -> None:
+    from backend.app.chemical_analysis import AnalysisWorker
     from backend.app.local_llm import configured_extractor
     from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
@@ -122,6 +123,7 @@ def main() -> None:
         Worker(sessions, storage),
         ParseWorker(sessions, storage, llm=configured_extractor()),
         MatchWorker(sessions, storage),
+        AnalysisWorker(sessions, storage),
     )
     while True:
         try:
