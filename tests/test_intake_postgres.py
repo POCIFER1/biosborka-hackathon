@@ -277,3 +277,107 @@ def test_matching_worker_publishes_revision_and_evidence(setup):
     assert client.get(endpoint, params=params).json() != client.get(
         endpoint, params={"run_id": changed},
     ).json()
+
+
+@pytest.mark.parametrize("setup", [4096], indirect=True)
+def test_context_review_search_approval_history_and_conflicts(setup):
+    from rdkit import Chem
+
+    client, sessions, storage = setup
+    pid = project(client)
+    sdf = "".join(
+        Chem.MolToMolBlock(Chem.MolFromSmiles(smiles)) + f">  <CODE>\n{code}\n\n$$$$\n"
+        for code, smiles in (("A", "CCO"), ("B", "CCN"))
+    ).encode()
+    for name, data in {
+        "structures.sdf": sdf,
+        "results.csv": b"id,smiles,value\nX,,5\nA,CC,6\nY,CCC,7\n",
+        "aliases.csv": b"alias,compound\nZ,\nZ,\n",
+        "references.txt": b"Laboratory code X refers to compound A.\n",
+        "alias-references.txt": b"First alias Z maps to A.\nSecond alias Z maps to B.\n",
+    }.items():
+        assert upload(client, pid, name, data).status_code == 201
+    intake = enqueue(client, pid)["id"]
+    assert Worker(sessions, storage).run_once()
+    parsed = client.post(f"/runs/{intake}/parse", json={"files": {
+        "structures.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
+        "results.csv": {"table": {"namespace": "chem", "columns": {
+            "id": "id", "smiles": "smiles", "value": "value",
+        }}},
+        "aliases.csv": {"table": {"namespace": "chem", "columns": {
+            "id": "alias", "compound_id": "compound",
+        }}},
+    }}).json()["id"]
+    assert ParseWorker(sessions, storage).run_once()
+    start = client.post(f"/runs/{parsed}/match", json={
+        "files": {"results.csv": {"role": "result_for_compound"},
+                  "aliases.csv": {"role": "alias", "compound_namespace": "chem"}},
+    })
+    assert start.status_code == 202, start.text
+    run = start.json()["id"]
+    base = f"/projects/{pid}/match-runs/{run}/reviews"
+    assert client.get(base).status_code == 409
+    assert MatchWorker(sessions, storage).run_once()
+    matches = client.get(f"/projects/{pid}/matches", params={"run_id": run}).json()
+    records = {r["id"]: r for r in client.get(f"/runs/{parsed}/records").json()}
+    queue = client.get(base).json()
+    cases = {records[row["record_id"]]["normalized_payload"]["identifier"]["value"]: row
+             for row in queue if row["relation_type"] == "RESULT_FOR_COMPOUND"}
+    url = f"{base}/{cases['X']['id']}"
+    detail = client.get(url, params={"query": "A", "suggest": True})
+    assert detail.status_code == 200, detail.text
+    data = detail.json()
+    document, = [item for item in data["document_hits"] if item["original_name"] == "references.txt"]
+    target, = data["identifier_hits"]
+    assert document["original_name"] == "references.txt"
+    assert data["suggestion"]["candidate_id"] is None
+    assert client.get(url.replace(pid, project(client))).status_code == 404
+    body = {
+        "expected_version": 0, "status": "CONFIRMED_EXPERT", "reviewer_id": "chemist",
+        "rationale": "Explicit lab code cross-reference", "relation_type": "RESULT_FOR_COMPOUND",
+        "target_id": target["id"],
+        "citations": [{"evidence_id": document["evidence"]["id"], "start": 0,
+                       "quote": "Laboratory code X refers to compound A."}],
+    }
+    assert client.post(url, json=body | {"target_id": str(uuid4())}).status_code == 422
+    forged = body | {"citations": [body["citations"][0] | {"quote": "Fabricated"}]}
+    assert client.post(url, json=forged).json()["detail"]["code"] == "INVALID_REVIEW_CITATION"
+    assert client.post(f"{base}/{cases['A']['id']}", json=body).status_code == 409
+    mismatch = client.post(f"{base}/{cases['Y']['id']}", json=body)
+    assert mismatch.json()["detail"]["code"] == "HARD_MATCH_CONFLICT", mismatch.text
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        attempts = list(workers.map(lambda _: client.post(url, json=body), range(2)))
+    assert sorted(response.status_code for response in attempts) == [201, 409], [
+        response.text for response in attempts
+    ]
+    assert client.get(base, params={"status": "CONFIRMED_EXPERT"}).json()[0]["id"] == cases["X"]["id"]
+    reopen = {"expected_version": 1, "status": "AMBIGUOUS", "reviewer_id": "chemist",
+              "rationale": "Awaiting the original laboratory log"}
+    assert client.post(url, json=reopen).status_code == 201
+    reject = reopen | {"expected_version": 2, "status": "REJECTED"}
+    assert client.post(url, json=reject).status_code == 201
+    final = client.get(url).json()
+    assert final["target_id"] is None
+    assert [entry["status"] for entry in final["history"]] == [
+        "REJECTED", "AMBIGUOUS", "CONFIRMED_EXPERT",
+    ]
+    assert {item["id"] for item in final["review_records"]} == {target["id"], document["id"]}
+    assert client.get(f"/projects/{pid}/matches", params={"run_id": run}).json() == matches
+
+    alias_cases = [item for item in queue if item["relation_type"] == "ALIAS_OF"]
+    responses = []
+    for alias_case, code, quote in zip(
+        alias_cases, ("A", "B"), ("First alias Z maps to A.", "Second alias Z maps to B."),
+        strict=True,
+    ):
+        alias_url = f"{base}/{alias_case['id']}"
+        details = client.get(alias_url, params={"query": code}).json()
+        evidence, = [item["evidence"] for item in details["document_hits"]
+                     if item["evidence"]["raw_excerpt"].startswith(quote)]
+        registry_entry, = details["identifier_hits"]
+        responses.append(client.post(alias_url, json=body | {
+            "target_id": registry_entry["id"], "relation_type": "ALIAS_OF",
+            "citations": [{"evidence_id": evidence["id"], "start": 0, "quote": quote}],
+        }))
+    assert responses[0].status_code == 201, responses[0].text
+    assert responses[1].json()["detail"]["code"] == "REGISTRY_COLLISION", responses[1].text

@@ -1,6 +1,6 @@
 import os
 from secrets import compare_digest
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from backend.app import context_review as review
 from backend.app.db import ExtractedRecord, Issue, Job, MatchDecision, Project, SourceFile
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
@@ -97,6 +98,7 @@ class BodyLimit:
 def create_app(
     sessions: sessionmaker, storage: LocalStorage, token: str, *,
     extractor_version: str | None = None,
+    suggestion_port: review.SuggestionPort | None = None,
 ) -> FastAPI:
     if not token or not token.isascii():
         raise ValueError("CHIMRAR_API_TOKEN must be a nonempty ASCII token")
@@ -110,6 +112,7 @@ def create_app(
     app = FastAPI(title="ХимРар", version="0.1.0", dependencies=[Depends(auth)])
     app.add_middleware(BodyLimit, max_bytes=storage.max_bytes)
     intake = Intake(sessions, storage)
+    suggestion_port = suggestion_port if suggestion_port is not None else review.DisabledSuggestion()
 
     @app.exception_handler(Problem)
     async def handle_problem(request: Request, exc: Problem):
@@ -224,6 +227,42 @@ def create_app(
                  "status": item.status, "rule_version": job.implementation, **item.details}
                 for item in db.scalars(query.offset(offset).limit(limit))
             ]
+
+    review_path = "/projects/{project_id}/match-runs/{run_id}/reviews"
+
+    @app.get(review_path)
+    def review_cases(
+        project_id: UUID, run_id: UUID,
+        status: review.ReviewStatus | Literal["CONFLICT", "MISSING"] | None = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        with sessions() as db:
+            return review.list_cases(db, review.match_run(db, project_id, run_id),
+                                     status, offset, limit)
+
+    @app.get(review_path + "/{decision_id}")
+    def review_case(
+        project_id: UUID, run_id: UUID, decision_id: UUID,
+        query: Annotated[review.Label, Query()] | None = None,
+        limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        suggest: bool = False,
+    ):
+        with sessions() as db:
+            job = review.match_run(db, project_id, run_id)
+            case = review.decision_for(db, job, decision_id)
+            data = review.context(db, job, case, query, limit)
+            if suggest:
+                data["suggestion"] = review.suggestions(db, job, case, data, suggestion_port)
+            return data
+
+    @app.post(review_path + "/{decision_id}", status_code=201)
+    def review_decision(project_id: UUID, run_id: UUID, decision_id: UUID, body: review.ReviewInput):
+        with sessions.begin() as db:
+            job = review.match_run(db, project_id, run_id, lock=True)
+            case = review.decision_for(db, job, decision_id)
+            entry = review.save_review(db, job, case, body)
+            return review.review_output(entry)
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

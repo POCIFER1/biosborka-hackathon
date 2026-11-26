@@ -139,6 +139,7 @@ class MatchDecision(Base):
             ["extracted_records.project_id", "extracted_records.run_id", "extracted_records.id"],
         ),
         UniqueConstraint("run_id", "record_id"),
+        UniqueConstraint("project_id", "run_id", "parse_run_id", "id", name="uq_match_scope"),
         CheckConstraint(
             "status IN ('CONFIRMED_ALGORITHMIC', 'AMBIGUOUS', 'CONFLICT', 'MISSING')"
         ),
@@ -155,3 +156,37 @@ class MatchDecision(Base):
     relation: Mapped[str | None] = mapped_column(String(30))
     status: Mapped[str] = mapped_column(String(30))
     details: Mapped[dict] = mapped_column(JSON)
+
+
+class MatchReview(Base):
+    __tablename__ = "match_reviews"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "run_id", "parse_run_id", "decision_id"],
+            ["match_decisions.project_id", "match_decisions.run_id",
+             "match_decisions.parse_run_id", "match_decisions.id"],
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "parse_run_id", "target_id"],
+            ["extracted_records.project_id", "extracted_records.run_id", "extracted_records.id"],
+        ),
+        UniqueConstraint("decision_id", "version"),
+        CheckConstraint("version > 0"),
+        CheckConstraint("status IN ('CONFIRMED_EXPERT', 'REJECTED', 'AMBIGUOUS')"),
+        CheckConstraint("(status = 'CONFIRMED_EXPERT') = (target_id IS NOT NULL)"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+    parse_run_id: Mapped[UUID] = mapped_column(Uuid)
+    decision_id: Mapped[UUID] = mapped_column(Uuid)
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30))
+    relation: Mapped[str | None] = mapped_column(String(30))
+    target_id: Mapped[UUID | None] = mapped_column(Uuid)
+    reviewer_id: Mapped[str] = mapped_column(String(200))
+    rule_version: Mapped[str] = mapped_column(String(40))
+    rationale: Mapped[str] = mapped_column(Text)
+    citations: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
