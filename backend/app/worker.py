@@ -112,14 +112,17 @@ class Worker:
 
 def main() -> None:
     from backend.app.local_llm import configured_extractor
+    from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
     from backend.app.runtime import runtime
 
     logging.basicConfig(level=logging.INFO)
     sessions, storage = runtime()
-    workers = (Worker(sessions, storage), ParseWorker(
-        sessions, storage, llm=configured_extractor(),
-    ))
+    workers = (
+        Worker(sessions, storage),
+        ParseWorker(sessions, storage, llm=configured_extractor()),
+        MatchWorker(sessions, storage),
+    )
     while True:
         try:
             worked = [worker.run_once() for worker in workers]

@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.app.api import create_app
 from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
+from backend.app.matching import MatchWorker
 from backend.app.parsing import ParseWorker
 from backend.app.storage import LocalStorage
 from backend.app.worker import Worker
@@ -22,7 +23,7 @@ CSV = b"id,value\n1,2\n"
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, request):
     raw = os.environ.get("CHIMRAR_TEST_DATABASE_URL")
     if not raw:
         pytest.skip("Set CHIMRAR_TEST_DATABASE_URL to run PostgreSQL integration tests")
@@ -36,7 +37,7 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.setenv("CHIMRAR_DATABASE_URL", url.render_as_string(hide_password=False))
         command.upgrade(Config("alembic.ini"), "head")
         sessions = sessionmaker(engine, expire_on_commit=False)
-        storage = LocalStorage(tmp_path, 128)
+        storage = LocalStorage(tmp_path, getattr(request, "param", 128))
         with TestClient(create_app(sessions, storage, AUTH["Authorization"].split()[1])) as client:
             client.headers.update(AUTH)
             yield client, sessions, storage
@@ -212,3 +213,67 @@ def test_parse_publishes_diagnostics_for_unresolved_column(setup):
     assert [r["issues"] for r in records] == [["UNRESOLVED_COLUMN"], ["UNRESOLVED_COLUMN"]]
     with sessions() as db:
         assert db.get(SourceFile, UUID(source["id"])).parse_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("setup", [4096], indirect=True)
+def test_matching_worker_publishes_revision_and_evidence(setup):
+    from rdkit import Chem
+
+    client, sessions, storage = setup
+    pid = project(client)
+    compound = Chem.MolFromSmiles("CCO")
+    sdf = (Chem.MolToMolBlock(compound) + ">  <CODE>\nA\n\n$$$$\n").encode()
+    for name, data in {
+        "structures.sdf": sdf,
+        "samples.csv": b"sample,compound,batch\nS,A,one\nS,A,two\n",
+        "results.csv": b"sample,batch,value\nS,two,5\nS,,6\n",
+    }.items():
+        assert upload(client, pid, name, data).status_code == 201
+    intake = enqueue(client, pid)["id"]
+    assert Worker(sessions, storage).run_once()
+    parsed = client.post(f"/runs/{intake}/parse", json={"files": {
+        "structures.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
+        "samples.csv": {"table": {"namespace": "lab", "columns": {
+            "id": "sample", "batch": "batch", "compound_id": "compound",
+        }}},
+        "results.csv": {"table": {"namespace": "lab", "columns": {
+            "id": "sample", "batch": "batch", "value": "value",
+        }}},
+    }}).json()["id"]
+    assert client.post(f"/runs/{parsed}/match").status_code == 409
+    assert ParseWorker(sessions, storage).run_once()
+
+    settings = {"files": {
+        "samples.csv": {"role": "sample", "compound_namespace": "chem"},
+        "results.csv": {"role": "result_for_sample"},
+    }}
+    response = client.post(f"/runs/{parsed}/match", json=settings)
+    assert response.status_code == 202, response.text
+    run_id = response.json()["id"]
+    endpoint = f"/projects/{pid}/matches"
+    params = {"run_id": run_id}
+    assert client.get(endpoint, params=params).status_code == 409
+    assert MatchWorker(sessions, storage).run_once()
+    assert client.post(f"/runs/{parsed}/match", json=settings).json()["id"] == run_id
+    assert client.get(f"/projects/{project(client)}/matches", params=params).status_code == 404
+    run = client.get(f"/runs/{run_id}").json()
+    assert run["result"] == {"parse_run_id": parsed, "counts": {
+        "CONFIRMED_ALGORITHMIC": 4, "AMBIGUOUS": 1,
+    }}
+    records = {item["id"]: item for item in client.get(f"/runs/{parsed}/records").json()}
+    rows = client.get(endpoint, params={**params, "relation": "RESULT_FOR_SAMPLE"}).json()
+    confirmed = next(row for row in rows if row["status"] == "CONFIRMED_ALGORITHMIC")
+    selected = records[confirmed["target"]["id"]]
+    assert selected["normalized_payload"]["fields"]["batch"] == "two"
+    assert confirmed["target"]["evidence_id"] == selected["evidence"]["id"]
+    assert confirmed["parse_run_id"] == parsed
+    unresolved = client.get(endpoint, params={**params, "status": "AMBIGUOUS"}).json()
+    assert len(unresolved) == 1
+    assert unresolved[0]["target"] is None
+
+    changed = client.post(f"/runs/{parsed}/match", json={}).json()["id"]
+    assert changed != run_id
+    assert MatchWorker(sessions, storage).run_once()
+    assert client.get(endpoint, params=params).json() != client.get(
+        endpoint, params={"run_id": changed},
+    ).json()

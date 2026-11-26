@@ -108,6 +108,7 @@ class ExtractedRecord(Base):
             ["evidence.project_id", "evidence.source_file_id", "evidence.id"],
         ),
         UniqueConstraint("run_id", "source_file_id", "ordinal"),
+        UniqueConstraint("project_id", "run_id", "id", name="uq_extract_run_record"),
         CheckConstraint("ordinal > 0"),
         CheckConstraint("status IN ('EXTRACTED', 'AMBIGUOUS', 'MISSING')"),
     )
@@ -123,3 +124,34 @@ class ExtractedRecord(Base):
     issues: Mapped[list[str]] = mapped_column(JSON)
     raw_payload: Mapped[dict] = mapped_column(JSON)
     normalized_payload: Mapped[dict] = mapped_column(JSON)
+
+
+class MatchDecision(Base):
+    __tablename__ = "match_decisions"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "run_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "parse_run_id", "record_id"],
+            ["extracted_records.project_id", "extracted_records.run_id", "extracted_records.id"],
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "parse_run_id", "target_id"],
+            ["extracted_records.project_id", "extracted_records.run_id", "extracted_records.id"],
+        ),
+        UniqueConstraint("run_id", "record_id"),
+        CheckConstraint(
+            "status IN ('CONFIRMED_ALGORITHMIC', 'AMBIGUOUS', 'CONFLICT', 'MISSING')"
+        ),
+        CheckConstraint("(status = 'CONFIRMED_ALGORITHMIC') = (target_id IS NOT NULL)"),
+        Index("ix_match_project_run_status", "project_id", "run_id", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+    parse_run_id: Mapped[UUID] = mapped_column(Uuid)
+    record_id: Mapped[UUID] = mapped_column(Uuid)
+    target_id: Mapped[UUID | None] = mapped_column(Uuid)
+    relation: Mapped[str | None] = mapped_column(String(30))
+    status: Mapped[str] = mapped_column(String(30))
+    details: Mapped[dict] = mapped_column(JSON)

@@ -11,9 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from backend.app.db import ExtractedRecord, Issue, Job, Project, SourceFile
+from backend.app.db import ExtractedRecord, Issue, Job, MatchDecision, Project, SourceFile
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
+from backend.app.matching import STAGE as MATCH_STAGE
+from backend.app.matching import MatchSettings, enqueue_match
+from backend.app.matching_rules import Relation, Status
 from backend.app.parsing import enqueue_parse, record_output, record_query, require_parse_run
 from backend.app.parsing_types import ParseSettings
 from backend.app.storage import LocalStorage
@@ -182,6 +185,45 @@ def create_app(
                 query = query.where(ExtractedRecord.status != "EXTRACTED")
             query = query.order_by(ExtractedRecord.source_file_id, ExtractedRecord.ordinal)
             return [record_output(*row) for row in db.execute(query.offset(offset).limit(limit))]
+
+    @app.post("/runs/{run_id}/match", status_code=202, response_model=RunOutput)
+    def match_run(run_id: UUID, response: Response, body: MatchSettings | None = None):
+        with sessions.begin() as db:
+            job = enqueue_match(db, run_id, body)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get("/projects/{project_id}/matches")
+    def matches(
+        project_id: UUID,
+        run_id: UUID,
+        status: Status | None = None,
+        relation: Relation | None = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ):
+        with sessions() as db:
+            job = db.get(Job, run_id)
+            if job is None or job.project_id != project_id or job.stage != MATCH_STAGE:
+                raise Problem("MATCH_RUN_NOT_FOUND", "Match run does not exist", 404,
+                              stage=MATCH_STAGE)
+            if job.status != "SUCCEEDED":
+                raise Problem("MATCH_NOT_PUBLISHED", "Match results are unavailable", 409,
+                              stage=MATCH_STAGE)
+            query = select(MatchDecision).where(
+                MatchDecision.project_id == project_id, MatchDecision.run_id == run_id,
+            )
+            if status is not None:
+                query = query.where(MatchDecision.status == status)
+            if relation is not None:
+                query = query.where(MatchDecision.relation == relation)
+            query = query.order_by(MatchDecision.record_id)
+            return [
+                {"id": item.id, "parse_run_id": item.parse_run_id, "relation": item.relation,
+                 "status": item.status, "rule_version": job.implementation, **item.details}
+                for item in db.scalars(query.offset(offset).limit(limit))
+            ]
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):
