@@ -27,7 +27,7 @@ class OllamaExtractor:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=25)
         try:
             body = json.dumps({
-                "model": self.model, "stream": False, "format": schema,
+                "model": self.model, "stream": False, "think": False, "format": schema,
                 "options": {"temperature": 0},
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
