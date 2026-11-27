@@ -1,4 +1,5 @@
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -13,7 +14,11 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.app.api import create_app
 from backend.app.chemical_analysis import AnalysisWorker
-from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
+from backend.app.db import Evidence, ExtractedRecord, Job, KnowledgeFragment, SourceFile
+from backend.app.knowledge import ContextWorker, enqueue_context
+from backend.app.knowledge_corpus import import_corpus
+from backend.app.knowledge_import import main as import_knowledge_cli
+from backend.app.knowledge_types import ContextRequest, CorpusInput, CorpusVersion
 from backend.app.matching import MatchWorker
 from backend.app.parsing import ParseWorker
 from backend.app.storage import LocalStorage
@@ -21,6 +26,160 @@ from backend.app.worker import Worker
 
 AUTH = {"Authorization": "Bearer integration-test"}
 CSV = b"id,value\n1,2\n"
+
+
+def knowledge_spec(project_id=None, **changes):
+    return CorpusInput.model_validate({
+        "name": "External fixtures", "version": "1", "project_id": project_id,
+        "excerpts": [
+            {
+                "source": "https://example.org/guide", "document": "Drafting handbook",
+                "version": "2", "published_on": "2024-05-01", "jurisdiction": "WO",
+                "area": "drafting", "kind": "GUIDELINE", "locator": "paragraph 3",
+                "text": "Chemical patent drafting uses examples. The support comes from disclosure.",
+            },
+            {
+                "source": "https://example.org/other", "document": "Other handbook",
+                "version": "1", "published_on": "2025-02-01", "jurisdiction": "EP",
+                "area": "terminology", "kind": "DEFINITION", "locator": "paragraph 1",
+                "text": "Patent applications involve careful chemical drafting.",
+            },
+        ],
+        **changes,
+    })
+
+
+def knowledge_project(client, enabled):
+    response = client.post("/projects", json={
+        "name": "Knowledge", "config": {"knowledge": {"enabled": enabled}},
+    })
+    assert response.status_code == 201
+    return response.json()["id"]
+
+
+def run_context(client, worker, project_id, **options):
+    body = {"query": "chemical patent drafting", "purpose": "PATENT_DRAFT", **options}
+    url = f"/projects/{project_id}/context-runs"
+    queued = client.post(url, json=body)
+    assert queued.status_code == 202, queued.text
+    result_url = f"{url}/{queued.json()['id']}"
+    assert client.get(result_url).status_code == 409
+    assert worker.run_once()
+    complete = client.get(f"/runs/{queued.json()['id']}").json()
+    assert complete["status"] == "SUCCEEDED", complete
+    repeated = client.post(url, json=body)
+    assert repeated.status_code == 200 and repeated.json() == complete
+    assert client.get(result_url).json() == complete["result"]
+    return complete["result"]
+
+
+def test_context_search_filters_and_original_citation(setup, tmp_path, monkeypatch, capsys):
+    client, sessions, storage = setup
+    pid = knowledge_project(client, True)
+    spec = knowledge_spec()
+    manifest = tmp_path / "corpus.json"
+    manifest.write_text(spec.model_dump_json(), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["knowledge_import", str(manifest)])
+    import_knowledge_cli()
+    version = CorpusVersion.model_validate_json(capsys.readouterr().out)
+    with sessions.begin() as db:
+        assert import_corpus(db, spec) == version
+    worker = ContextWorker(sessions, storage)
+    result = run_context(client, worker, pid, corpus_version_id=str(version.id))
+    assert result["status"] == "VERIFIED"
+    assert result["corpus"]["sha256"] == version.sha256
+    assert [item["locator"] for item in result["citations"]] == ["paragraph 3", "paragraph 1"]
+    match = result["citations"][0]
+    assert spec.excerpts[0].text[match["start"]:match["end"]] == match["quote"]
+    assert match["original_sha256"]
+    for field, value in [
+        ("source", "https://example.org/guide"), ("as_of", "2024-12-31"),
+        ("jurisdiction", "WO"), ("area", "drafting"), ("kind", "GUIDELINE"),
+    ]:
+        result = run_context(client, worker, pid, corpus_version_id=str(version.id),
+                             **{field: value})
+        assert [item["locator"] for item in result["citations"]] == ["paragraph 3"]
+    result = run_context(client, worker, pid, corpus_version_id=str(version.id),
+                         published_from="2025-01-01")
+    assert [item["locator"] for item in result["citations"]] == ["paragraph 1"]
+
+
+def test_context_access_disabled_and_immutable_version(setup):
+    from backend.app.domain import Problem
+
+    client, sessions, storage = setup
+    owner = knowledge_project(client, True)
+    other = knowledge_project(client, True)
+    disabled = knowledge_project(client, False)
+    spec = knowledge_spec(owner)
+    with sessions.begin() as db:
+        private = import_corpus(db, spec)
+        public = import_corpus(db, knowledge_spec())
+    changed = spec.model_copy(update={"excerpts": spec.excerpts[:1]})
+    with sessions.begin() as db, pytest.raises(Problem, match="new version"):
+        import_corpus(db, changed)
+    worker = ContextWorker(sessions, storage)
+    own = run_context(client, worker, owner, corpus_version_id=str(private.id))
+    assert own["status"] == "VERIFIED"
+    foreign = client.get(f"/projects/{other}/context-runs/{own['run_id']}")
+    assert foreign.status_code == 404
+    for pid, version, code in [
+        (other, private.id, "CORPUS_UNAVAILABLE"),
+        (other, uuid4(), "CORPUS_UNAVAILABLE"),
+        (disabled, public.id, "RAG_DISABLED"),
+    ]:
+        result = run_context(client, worker, pid, corpus_version_id=str(version),
+                             semantic=True, extract_guidance=True)
+        assert result["status"] == "FALLBACK"
+        assert result["citations"] == []
+        assert result["corpus"] is None
+        assert [item["code"] for item in result["issues"]] == [code]
+        assert result["fallback"]["template"] == [
+            "SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS",
+        ]
+
+
+def test_context_corrupt_fragment_and_unavailable_model_return_limited_context(setup):
+    client, sessions, storage = setup
+    pid = knowledge_project(client, True)
+    with sessions.begin() as db:
+        version = import_corpus(db, knowledge_spec())
+        db.execute(update(KnowledgeFragment).where(
+            KnowledgeFragment.text.like("Chemical patent drafting%")
+        ).values(end=KnowledgeFragment.end - 1))
+    result = run_context(client, ContextWorker(sessions, storage), pid,
+                         corpus_version_id=str(version.id), extract_guidance=True, semantic=True)
+    assert result["status"] == "LIMITED"
+    assert [item["locator"] for item in result["citations"]] == ["paragraph 1"]
+    assert {item["code"] for item in result["issues"]} == {
+        "SEMANTIC_UNAVAILABLE", "SOURCE_CITATION_UNVERIFIED", "GUIDANCE_UNAVAILABLE",
+    }
+
+
+def test_context_hybrid_search_uses_index_and_applies_filters_to_semantics(setup):
+    class FakeEmbeddings:
+        version = "fake:embeddings-v1"
+
+        def embed(self, texts):
+            return [[1, 0] if "handbook" in text or "Other" in text
+                    or text.startswith("Patent applications") else [0, 1] for text in texts]
+
+    client, sessions, storage = setup
+    pid = knowledge_project(client, True)
+    embeddings = FakeEmbeddings()
+    with sessions.begin() as db:
+        version = import_corpus(db, knowledge_spec(), embeddings)
+    worker = ContextWorker(sessions, storage, embeddings=embeddings)
+    for jurisdiction, locators in [(None, ["paragraph 1"]), ("WO", [])]:
+        request = ContextRequest(query="handbook", purpose="MARKUSH", semantic=True,
+                                 corpus_version_id=version.id, jurisdiction=jurisdiction)
+        with sessions.begin() as db:
+            job = enqueue_context(db, UUID(pid), request, embedding_version=embeddings.version)
+        assert worker.run_once()
+        result = client.get(f"/runs/{job.id}").json()["result"]
+        assert result["embedding_version"] == embeddings.version
+        assert [item["locator"] for item in result["citations"]] == locators
+        assert result["status"] == ("VERIFIED" if locators else "FALLBACK")
 
 
 @pytest.fixture

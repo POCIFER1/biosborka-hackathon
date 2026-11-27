@@ -11,7 +11,8 @@ from backend.app.db import Evidence, ExtractedRecord, Job, SourceFile
 from backend.app.domain import Problem
 from backend.app.intake import STAGE as INTAKE_STAGE
 from backend.app.intake import digest, require_project
-from backend.app.parse_documents import PROMPT_VERSION, LLMPort, decode, parse_document
+from backend.app.llm import LLMPort
+from backend.app.parse_documents import PROMPT_VERSION, decode, parse_document
 from backend.app.parse_structures import parse_sdf
 from backend.app.parse_tables import parse_csv, parse_xlsx
 from backend.app.parsing_types import FileSettings, ParseSettings, Record, diagnostic

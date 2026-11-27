@@ -1,10 +1,11 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    JSON, BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint,
+    JSON, BigInteger, CheckConstraint, Computed, Date, DateTime, ForeignKey, ForeignKeyConstraint,
     Index, Integer, String, Text, UniqueConstraint, Uuid, func,
 )
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -223,3 +224,54 @@ class ChemicalAnalysis(Base):
     project_id: Mapped[UUID] = mapped_column(Uuid)
     dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
     payload: Mapped[dict] = mapped_column(JSON)
+
+
+class KnowledgeCorpus(Base):
+    __tablename__ = "knowledge_corpora"
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", "version", name="uq_knowledge_corpus_version",
+                         postgresql_nulls_not_distinct=True),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("projects.id"))
+    name: Mapped[str] = mapped_column(String(200))
+    version: Mapped[str] = mapped_column(String(200))
+    sha256: Mapped[str] = mapped_column(String(64))
+    embedding_version: Mapped[str | None] = mapped_column(Text)
+
+
+class KnowledgeOriginal(Base):
+    __tablename__ = "knowledge_originals"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    corpus_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_corpora.id"), index=True)
+    source: Mapped[str] = mapped_column(Text)
+    document: Mapped[str] = mapped_column(String(200))
+    version: Mapped[str] = mapped_column(String(200))
+    published_on: Mapped[date] = mapped_column(Date)
+    jurisdiction: Mapped[str] = mapped_column(String(200))
+    area: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(20))
+    locator: Mapped[str] = mapped_column(String(200))
+    text: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
+class KnowledgeFragment(Base):
+    __tablename__ = "knowledge_fragments"
+    __table_args__ = (
+        UniqueConstraint("original_id", "start", name="uq_knowledge_fragment_start"),
+        CheckConstraint('"start" >= 0 AND "end" > "start"', name="ck_knowledge_fragment_span"),
+        Index("ix_knowledge_fragment_search", "search_vector", postgresql_using="gin"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    original_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_originals.id"))
+    start: Mapped[int] = mapped_column(Integer)
+    end: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list[float] | None] = mapped_column(JSON(none_as_null=True))
+    search_vector: Mapped[str] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('simple'::regconfig, text)", persisted=True),
+    )

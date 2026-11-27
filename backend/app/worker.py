@@ -112,18 +112,21 @@ class Worker:
 
 def main() -> None:
     from backend.app.chemical_analysis import AnalysisWorker
-    from backend.app.local_llm import configured_extractor
+    from backend.app.knowledge import ContextWorker
+    from backend.app.local_llm import configured_embeddings, configured_extractor
     from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
     from backend.app.runtime import runtime
 
     logging.basicConfig(level=logging.INFO)
     sessions, storage = runtime()
+    extractor = configured_extractor()
     workers = (
         Worker(sessions, storage),
-        ParseWorker(sessions, storage, llm=configured_extractor()),
+        ParseWorker(sessions, storage, llm=extractor),
         MatchWorker(sessions, storage),
         AnalysisWorker(sessions, storage),
+        ContextWorker(sessions, storage, llm=extractor, embeddings=configured_embeddings()),
     )
     while True:
         try:

@@ -1,6 +1,6 @@
 import io
 import re
-from typing import Literal, Protocol
+from typing import Literal
 from zipfile import BadZipFile
 
 from docx import Document
@@ -11,6 +11,7 @@ from pydantic import Field, ValidationError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+from backend.app.llm import LLMPort
 from backend.app.parsing_types import Record, Settings, diagnostic
 
 PROMPT_VERSION = "document-facts-v1"
@@ -29,12 +30,6 @@ class Candidate(Settings):
 
 class Extraction(Settings):
     facts: list[Candidate] = Field(max_length=100)
-
-
-class LLMPort(Protocol):
-    version: str
-
-    def extract(self, *, text: str, schema: dict, prompt_version: str) -> str: ...
 
 
 def decode(blob: bytes) -> str:

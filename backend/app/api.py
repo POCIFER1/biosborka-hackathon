@@ -20,6 +20,8 @@ from backend.app.db import (
 )
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
+from backend.app.knowledge import enqueue_context, published_context
+from backend.app.knowledge_types import ContextBundle, ContextRequest
 from backend.app.matching import STAGE as MATCH_STAGE
 from backend.app.matching import MatchSettings, enqueue_match
 from backend.app.matching_rules import Relation, Status
@@ -104,6 +106,7 @@ def create_app(
     sessions: sessionmaker, storage: LocalStorage, token: str, *,
     extractor_version: str | None = None,
     suggestion_port: review.SuggestionPort | None = None,
+    embedding_version: str | None = None,
 ) -> FastAPI:
     if not token or not token.isascii():
         raise ValueError("CHIMRAR_API_TOKEN must be a nonempty ASCII token")
@@ -329,14 +332,30 @@ def create_app(
             result.extend({"run_id": job.id, **job.error} for job in failures)
             return result
 
+    @app.post("/projects/{project_id}/context-runs", status_code=202, response_model=RunOutput)
+    def context_run(project_id: UUID, body: ContextRequest, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_context(db, project_id, body, llm_version=extractor_version,
+                                  embedding_version=embedding_version)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get("/projects/{project_id}/context-runs/{run_id}", response_model=ContextBundle)
+    def context_result(project_id: UUID, run_id: UUID):
+        with sessions() as db:
+            return published_context(db, project_id, run_id)
+
     return app
 
 
 def app_factory() -> FastAPI:
-    from backend.app.local_llm import configured_extractor
+    from backend.app.local_llm import configured_embeddings, configured_extractor
     from backend.app.runtime import runtime
 
     sessions, storage = runtime()
     extractor = configured_extractor()
+    embeddings = configured_embeddings()
     return create_app(sessions, storage, os.environ["CHIMRAR_API_TOKEN"],
-                      extractor_version=extractor.version if extractor else None)
+                      extractor_version=extractor.version if extractor else None,
+                      embedding_version=embeddings.version if embeddings else None)
