@@ -574,3 +574,202 @@ def test_context_review_search_approval_history_and_conflicts(setup):
         }))
     assert responses[0].status_code == 201, responses[0].text
     assert responses[1].json()["detail"]["code"] == "REGISTRY_COLLISION", responses[1].text
+
+
+
+def prepare_markush_analysis(setup, *, extra_record=False):
+    from rdkit import Chem
+
+    client, sessions, storage = setup
+    pid = project(client)
+    sdf = "".join(
+        Chem.MolToMolBlock(Chem.MolFromSmiles(smiles)) + f">  <CODE>\n{code}\n\n$$$$\n"
+        for smiles, code in [("Fc1ncc(C)cc1", "A"), ("Clc1ncc(O)cc1", "B")]
+    ).encode()
+    assert upload(client, pid, "series.sdf", sdf).status_code == 201
+    if extra_record:
+        assert upload(client, pid, "results.csv", b"id,value\nX,2\n").status_code == 201
+    intake = enqueue(client, pid)["id"]
+    assert Worker(sessions, storage).run_once()
+    parsed = client.post(f"/runs/{intake}/parse", json={"files": {
+        "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
+        "results.csv": {"table": {"namespace": "chem", "columns": {"id": "id", "value": "value"}}},
+    }}).json()["id"]
+    assert ParseWorker(sessions, storage).run_once()
+    match = client.post(f"/runs/{parsed}/match", json={"files": {
+        "results.csv": {"role": "result_for_compound", "compound_namespace": "chem"},
+    }}).json()["id"]
+    assert MatchWorker(sessions, storage).run_once()
+    records = client.get(f"/runs/{parsed}/records").json()
+    compounds = [row["id"] for row in records if row["record_type"] == "structure"]
+    assert len(compounds) == 2
+    analysis = client.post(f"/projects/{pid}/match-runs/{match}/analyze", json={"series": [{
+        "name": "test series", "compound_ids": compounds, "reviewer_id": "expert-test",
+        "rationale": "Synthetic data", "core_smarts": "[*:1]c1ncc([*:2])cc1",
+    }]})
+    assert analysis.status_code == 202, analysis.text
+    aid = analysis.json()["id"]
+    return pid, aid, match, compounds
+
+
+@pytest.mark.parametrize("setup", [8192], indirect=True)
+def test_markush_publishes_from_uploaded_structures_and_pins_run_versions(setup):
+    from backend.app.markush import MarkushWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, compounds = prepare_markush_analysis(setup)
+    other = project(client)
+    endpoint = f"/projects/{pid}/analyses/{aid}/markush"
+    settings = {"series_name": "test series", "rule_version": "test-v1"}
+    assert client.post(endpoint, json=settings).status_code == 409
+    assert AnalysisWorker(sessions, storage).run_once()
+    assert client.post(endpoint, json={"series_name": "missing"}).status_code == 422
+    assert client.post(f"/projects/{other}/analyses/{aid}/markush", json=settings).status_code == 404
+
+    queued = client.post(endpoint, json=settings)
+    assert queued.status_code == 202, queued.text
+    run_id = queued.json()["id"]
+    assert client.post(endpoint, json=settings).json()["id"] == run_id
+    query = {"run_id": run_id}
+    output = f"/projects/{pid}/markush-variants"
+    assert client.get(output, params=query).status_code == 409
+    assert MarkushWorker(sessions, storage).run_once()
+
+    rerun = client.post(endpoint, json=settings)
+    assert rerun.status_code == 200 and rerun.json()["id"] == run_id
+    assert client.get(f"/projects/{other}/markush-variants", params=query).status_code == 404
+    result = client.get(output, params=query).json()
+    a, b = result["variants"]
+    assert result["analysis_id"] == aid and result["run_id"] == run_id
+    source = client.get(f"/projects/{pid}/analyses/{aid}").json()
+    assert result["dataset_revision_id"] == source["dataset_revision_id"]
+    assert result["rule_version"] == "test-v1"
+    assert (a["level"], b["level"]) == ("A", "B")
+    assert [v["space"]["exact_distinct_structures"] for v in (a, b)] == [2, 4]
+    assert {row["compound_id"] for row in b["coverage"]} == set(compounds)
+    assert all(row["status"] == "MATCH" and row["evidence_ids"] for row in b["coverage"])
+
+    changed = client.post(endpoint, json={**settings, "rule_version": "test-v2"}).json()["id"]
+    assert changed != run_id
+    assert MarkushWorker(sessions, storage).run_once()
+    assert client.get(output, params=query).json() == result
+
+
+@pytest.mark.parametrize("setup", [8192], indirect=True)
+def test_markush_approval_checks_reports_versions_and_scope(setup):
+    from backend.app.domain import Problem
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_review import require_approved_markush
+    from backend.app.markush_validation import MarkushValidationWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, compounds = prepare_markush_analysis(setup)
+    assert AnalysisWorker(sessions, storage).run_once()
+    endpoint = f"/projects/{pid}/analyses/{aid}/markush"
+    generation = {"series_name": "test series"}
+    run = client.post(endpoint, json=generation).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    output = client.get(f"/projects/{pid}/markush-variants", params={"run_id": run}).json()
+    a, b = output["variants"]
+    path = f"/projects/{pid}/markush-runs/{run}/validation"
+    decision_path = f"/projects/{pid}/markush-variants/{b['id']}/decision"
+    body = {"decision": "APPROVE", "expected_version": 0, "validation_id": str(uuid4()),
+            "reviewer_id": "chemist", "rationale": "Reviewed the synthetic scope"}
+    assert client.post(decision_path, json=body).json()["detail"]["code"] == "MARKUSH_VALIDATION_REQUIRED"
+    assert client.get(path).status_code == 409
+    queued = client.post(path)
+    assert queued.status_code == 202, queued.text
+    validation = queued.json()["id"]
+    assert client.post(path).json()["id"] == validation
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    assert client.get(f"/runs/{validation}").json()["status"] == "SUCCEEDED"
+    report = client.get(path).json()
+    assert report["status"] == "REVIEW_READY"
+    assert report["active_approval_id"] is None
+    assert report["review_version"] == 0
+    assert len(report["evidence"]) == 2
+    assert all(ref["locator"] and ref["source_version"] == 1 for ref in report["evidence"].values())
+    assert client.post(decision_path, json=body).json()["detail"]["code"] == "STALE_MARKUSH_REVIEW"
+    body["validation_id"] = validation
+    other = project(client)
+    assert client.get(path.replace(pid, other)).status_code == 404
+    assert client.post(decision_path.replace(pid, other), json=body).status_code == 404
+    assert client.post(decision_path, json=body | {"rationale": "  "}).status_code == 422
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(lambda _: client.post(decision_path, json=body), range(2)))
+    assert sorted(row.status_code for row in responses) == [201, 409]
+    approval = next(row.json() for row in responses if row.status_code == 201)
+    assert approval["variant_hash"] == report["variants"][1]["variant_hash"]
+    assert report["dataset_revision_id"] == approval["dataset_revision_id"]
+    with sessions.begin() as db:
+        resolved = require_approved_markush(db, UUID(pid), UUID(approval["id"]))
+        assert resolved.model.level == "B"
+        assert set(map(str, resolved.compound_ids)) == set(compounds)
+
+    a_path = decision_path.replace(b["id"], a["id"])
+    replacement = client.post(a_path, json=body | {"expected_version": 1})
+    assert replacement.status_code == 201, replacement.text
+    active = replacement.json()["id"]
+    current = client.get(path).json()
+    assert current["active_approval_id"] == active
+    assert [row["id"] for row in current["reviews"]] == [active, approval["id"]]
+    with sessions.begin() as db, pytest.raises(Problem, match="current approved variant"):
+        require_approved_markush(db, UUID(pid), UUID(approval["id"]))
+
+    new_run = client.post(endpoint, json=generation | {"rule_version": "test-v2"}).json()["id"]
+    assert new_run != run
+    assert client.post(endpoint, json=generation).json()["id"] == run
+    stale = client.get(path).json()
+    assert stale["status"] == "STALE" and stale["active_approval_id"] is None
+    assert stale["issues"][-1]["code"] == "MARKUSH_RUN_SUPERSEDED"
+    assert len(stale["reviews"]) == 2
+    with sessions.begin() as db, pytest.raises(Problem) as err:
+        require_approved_markush(db, UUID(pid), UUID(active))
+    assert err.value.code == "MARKUSH_RUN_SUPERSEDED"
+
+
+@pytest.mark.parametrize("setup", [8192], indirect=True)
+def test_markush_blocks_critical_approval_and_detects_source_and_fact_updates(setup):
+    from rdkit import Chem
+
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+
+    client, sessions, storage = setup
+    pid, aid, match, _ = prepare_markush_analysis(setup, extra_record=True)
+    assert AnalysisWorker(sessions, storage).run_once()
+    enqueue_generation = f"/projects/{pid}/analyses/{aid}/markush"
+    run = client.post(enqueue_generation, json={"series_name": "test series", "exclusions": [{
+        "groups": {"R1": "F[*:1]"},
+        "approval": {"reviewer_id": "chemist", "rationale": "Evaluate the excluded combination"},
+    }]}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    path = f"/projects/{pid}/markush-runs/{run}/validation"
+    validation = client.post(path).json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    report = client.get(path).json()
+    assert report["status"] == "BLOCKED"
+    variant = report["variants"][0]
+    decision = f"/projects/{pid}/markush-variants/{variant['variant_id']}/decision"
+    body = {"decision": "APPROVE", "expected_version": 0, "validation_id": validation,
+            "reviewer_id": "chemist", "rationale": "Reviewed the excluded combination"}
+    assert client.post(decision, json=body).json()["detail"]["code"] == "MARKUSH_APPROVAL_BLOCKED"
+    request_changes = client.post(decision, json=body | {"decision": "REQUEST_CHANGES"})
+    assert request_changes.status_code == 201, request_changes.text
+    assert client.get(path).json()["active_approval_id"] is None
+
+    reviews = f"/projects/{pid}/match-runs/{match}/reviews"
+    missing, = client.get(reviews, params={"status": "MISSING"}).json()
+    revision = client.post(f"{reviews}/{missing['id']}", json={
+        "expected_version": 0, "status": "REJECTED", "reviewer_id": "chemist",
+        "rationale": "The experimental source needs correction",
+    })
+    assert revision.status_code == 201, revision.text
+    stale = client.get(path).json()
+    assert stale["status"] == "STALE"
+    assert {row["code"] for row in stale["issues"]} == {"DATASET_REVIEW_CHANGED"}
+
+    replacement = Chem.MolToMolBlock(Chem.MolFromSmiles("CCO")) + ">  <CODE>\nC\n\n$$$$\n"
+    assert upload(client, pid, "series.sdf", replacement.encode()).status_code == 201
+    issues = client.get(path).json()["issues"]
+    assert {row["code"] for row in issues} == {"DATASET_REVIEW_CHANGED", "SOURCE_VERSION_CHANGED"}

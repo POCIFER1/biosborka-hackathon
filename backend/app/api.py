@@ -15,13 +15,18 @@ from backend.app import context_review as review
 from backend.app.chemical_analysis import enqueue_analysis
 from backend.app.chemical_types import AnalysisSettings
 from backend.app.db import (
-    ChemicalAnalysis, DatasetRevision, ExtractedRecord, Issue, Job, MatchDecision, Project,
-    SourceFile,
+    ChemicalAnalysis, DatasetRevision, ExtractedRecord, Issue, Job, MarkushVariant, MatchDecision,
+    Project, SourceFile,
 )
 from backend.app.domain import Problem
 from backend.app.intake import Intake, require_project
 from backend.app.knowledge import enqueue_context, published_context
 from backend.app.knowledge_types import ContextBundle, ContextRequest
+from backend.app.markush import STAGE as MARKUSH_STAGE
+from backend.app.markush import enqueue_markush
+from backend.app.markush_review import ReviewInput, ReviewOutput, review_state, save_review
+from backend.app.markush_types import MarkushSettings
+from backend.app.markush_validation import enqueue_validation
 from backend.app.matching import STAGE as MATCH_STAGE
 from backend.app.matching import MatchSettings, enqueue_match
 from backend.app.matching_rules import Relation, Status
@@ -313,6 +318,54 @@ def create_app(
                 raise Problem("DATASET_NOT_FOUND", "Dataset revision does not exist", 404)
             return {"id": item.id, "input_hash": item.input_hash,
                     "config_hash": item.config_hash, "manifest": item.manifest}
+
+    @app.post("/projects/{project_id}/analyses/{analysis_id}/markush",
+              status_code=202, response_model=RunOutput)
+    def markush(project_id: UUID, analysis_id: UUID, body: MarkushSettings, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_markush(db, project_id, analysis_id, body)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get("/projects/{project_id}/markush-variants")
+    def markush_variants(
+        project_id: UUID, run_id: UUID,
+    ):
+        with sessions() as db:
+            job = db.scalar(select(Job).filter_by(project_id=project_id, id=run_id, stage=MARKUSH_STAGE))
+            if job is None:
+                raise Problem("MARKUSH_RUN_NOT_FOUND", "Markush run does not exist", 404,
+                              stage=MARKUSH_STAGE)
+            if job.status != "SUCCEEDED":
+                raise Problem("MARKUSH_NOT_PUBLISHED", "Markush results are unavailable", 409,
+                              stage=MARKUSH_STAGE)
+            rows = db.scalars(select(MarkushVariant).filter_by(
+                project_id=project_id, run_id=run_id,
+            ).order_by(MarkushVariant.level))
+            return {"run_id": run_id, "project_id": project_id, "config_hash": job.config_hash,
+                    **job.result, "variants": [{"id": item.id, **item.payload} for item in rows]}
+
+    validation_path = "/projects/{project_id}/markush-runs/{run_id}/validation"
+
+    @app.post(validation_path, status_code=202, response_model=RunOutput)
+    def validate_markush(project_id: UUID, run_id: UUID, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_validation(db, project_id, run_id)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get(validation_path)
+    def markush_validation(project_id: UUID, run_id: UUID):
+        with sessions() as db:
+            return review_state(db, project_id, run_id)
+
+    @app.post("/projects/{project_id}/markush-variants/{variant_id}/decision",
+              status_code=201, response_model=ReviewOutput)
+    def markush_decision(project_id: UUID, variant_id: UUID, body: ReviewInput):
+        with sessions.begin() as db:
+            return save_review(db, project_id, variant_id, body)
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

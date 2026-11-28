@@ -114,6 +114,8 @@ def main() -> None:
     from backend.app.chemical_analysis import AnalysisWorker
     from backend.app.knowledge import ContextWorker
     from backend.app.local_llm import configured_embeddings, configured_extractor
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
     from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
     from backend.app.runtime import runtime
@@ -127,6 +129,8 @@ def main() -> None:
         MatchWorker(sessions, storage),
         AnalysisWorker(sessions, storage),
         ContextWorker(sessions, storage, llm=extractor, embeddings=configured_embeddings()),
+        MarkushWorker(sessions, storage),
+        MarkushValidationWorker(sessions, storage),
     )
     while True:
         try:

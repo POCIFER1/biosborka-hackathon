@@ -213,6 +213,7 @@ class DatasetRevision(Base):
 class ChemicalAnalysis(Base):
     __tablename__ = "chemical_analyses"
     __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_chemical_analysis_scope"),
         ForeignKeyConstraint(["project_id", "id"], ["jobs.project_id", "jobs.id"]),
         ForeignKeyConstraint(
             ["project_id", "dataset_revision_id"], ["dataset_revisions.project_id", "dataset_revisions.id"],
@@ -224,6 +225,68 @@ class ChemicalAnalysis(Base):
     project_id: Mapped[UUID] = mapped_column(Uuid)
     dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
     payload: Mapped[dict] = mapped_column(JSON)
+
+
+class MarkushVariant(Base):
+    __tablename__ = "markush_variants"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "run_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "analysis_id"], ["chemical_analyses.project_id", "chemical_analyses.id"],
+        ),
+        UniqueConstraint("project_id", "run_id", "level", name="uq_markush_run_level"),
+        UniqueConstraint("project_id", "run_id", "id", name="uq_markush_variant_scope"),
+        CheckConstraint("level IN ('A', 'B', 'C')", name="ck_markush_level"),
+        Index("ix_markush_project_analysis", "project_id", "analysis_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+    analysis_id: Mapped[UUID] = mapped_column(Uuid)
+    level: Mapped[str] = mapped_column(String(1))
+    payload: Mapped[dict] = mapped_column(JSON)
+
+
+class MarkushSeriesHead(Base):
+    __tablename__ = "markush_series_heads"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "run_id"], ["jobs.project_id", "jobs.id"]),
+    )
+
+    project_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    series_name: Mapped[str] = mapped_column(String(200), primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+
+
+class MarkushReview(Base):
+    __tablename__ = "markush_reviews"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "run_id", "variant_id"],
+            ["markush_variants.project_id", "markush_variants.run_id", "markush_variants.id"],
+        ),
+        ForeignKeyConstraint(["project_id", "validation_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "dataset_revision_id"], ["dataset_revisions.project_id", "dataset_revisions.id"],
+        ),
+        UniqueConstraint("run_id", "version", name="uq_markush_review_version"),
+        CheckConstraint("version > 0"),
+        CheckConstraint("decision IN ('APPROVE', 'REJECT', 'REQUEST_CHANGES')"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid)
+    variant_id: Mapped[UUID] = mapped_column(Uuid)
+    validation_id: Mapped[UUID] = mapped_column(Uuid)
+    dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
+    variant_hash: Mapped[str] = mapped_column(String(64))
+    version: Mapped[int] = mapped_column(Integer)
+    decision: Mapped[str] = mapped_column(String(20))
+    reviewer_id: Mapped[str] = mapped_column(String(200))
+    rationale: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class KnowledgeCorpus(Base):
