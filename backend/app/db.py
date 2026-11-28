@@ -271,6 +271,7 @@ class MarkushReview(Base):
             ["project_id", "dataset_revision_id"], ["dataset_revisions.project_id", "dataset_revisions.id"],
         ),
         UniqueConstraint("run_id", "version", name="uq_markush_review_version"),
+        UniqueConstraint("project_id", "id", "dataset_revision_id", name="uq_markush_approval_scope"),
         CheckConstraint("version > 0"),
         CheckConstraint("decision IN ('APPROVE', 'REJECT', 'REQUEST_CHANGES')"),
     )
@@ -286,6 +287,27 @@ class MarkushReview(Base):
     decision: Mapped[str] = mapped_column(String(20))
     reviewer_id: Mapped[str] = mapped_column(String(200))
     rationale: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PatentDraft(Base):
+    __tablename__ = "patent_drafts"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "approval_id", "dataset_revision_id"],
+            ["markush_reviews.project_id", "markush_reviews.id", "markush_reviews.dataset_revision_id"],
+        ),
+        CheckConstraint("version > 0", name="ck_patent_draft_version"),
+        Index("ix_patent_drafts_project", "project_id", "id", "version"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    approval_id: Mapped[UUID] = mapped_column(Uuid)
+    dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
+    payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

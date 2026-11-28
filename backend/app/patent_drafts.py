@@ -1,0 +1,251 @@
+import logging
+from copy import deepcopy
+from time import monotonic
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, load_only
+
+from backend.app.db import DatasetRevision, ExtractedRecord, Job, PatentDraft
+from backend.app.domain import Problem
+from backend.app.intake import digest, require_project
+from backend.app.knowledge import enabled, published_context
+from backend.app.knowledge_types import ContextBundle
+from backend.app.llm import LLMPort
+from backend.app.markush_review import ApprovedMarkush, require_approved_markush
+from backend.app.patent_generation import CAPTIONS, build_draft, selected_synthesis
+from backend.app.patent_prose import PROMPT_VERSION, summary_suggestion
+from backend.app.patent_types import IMPLEMENTATION, STAGE, TEMPLATE_VERSION, DraftEdit, DraftRequest
+from backend.app.worker import Worker
+
+logger = logging.getLogger(__name__)
+
+
+def problem(code: str, message: str, status: int = 409) -> Problem:
+    return Problem(code, message, status, stage=STAGE)
+
+
+def contexts_for(db: Session, project_id: UUID, settings: DraftRequest) -> dict[str, ContextBundle]:
+    if settings.external_sections and not enabled(require_project(db, project_id).config):
+        raise problem("DRAFT_CONTEXT_DISABLED", "External context is disabled for this project")
+    contexts = {}
+    for section in ("TECHNICAL FIELD", "BACKGROUND"):
+        if section not in settings.external_sections:
+            continue
+        context = published_context(db, project_id, settings.external_sections[section])
+        if (context.purpose != "PATENT_DRAFT" or context.status != "VERIFIED"
+                or context.corpus is None or not context.citations):
+            raise problem("DRAFT_CONTEXT_UNVERIFIED", "Select verified drafting context", 422)
+        contexts[section] = context
+    return contexts
+
+
+def context_hashes(contexts: dict[str, ContextBundle]) -> dict[str, str]:
+    return {key: digest(value.model_dump(mode="json")) for key, value in contexts.items()}
+
+
+def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
+                  *, llm_version: str | None = None) -> Job:
+    resolved = require_approved_markush(db, project_id, settings.approval_id)
+    approval = resolved.approval
+    revision = db.get(DatasetRevision, approval.dataset_revision_id)
+    config = {
+        "request": settings.model_dump(mode="json"), "template_version": TEMPLATE_VERSION,
+        "llm_version": llm_version if settings.suggest_prose else None,
+        "prompt_version": PROMPT_VERSION if settings.suggest_prose else None,
+        "context_hashes": context_hashes(contexts_for(db, project_id, settings)),
+    }
+    key = dict(project_id=project_id, stage=STAGE, implementation=IMPLEMENTATION,
+               input_hash=digest({"revision": revision.input_hash,
+                                  "approval_id": str(approval.id), "variant": approval.variant_hash}),
+               config_hash=digest(config))
+    job = db.scalar(select(Job).filter_by(**key))
+    if job is None:
+        job = Job(**key, config=config, inputs=revision.manifest["source_versions"])
+        db.add(job)
+        db.flush()
+    return job
+
+
+def pinned_synthesis(db: Session, revision: DatasetRevision, compound_ids: set[str]) -> dict:
+    links = selected_synthesis(revision.manifest, compound_ids)
+    records = {}
+    for start in range(0, len(links), 500):
+        ids = [UUID(link["record_id"]) for link in links[start:start + 500]]
+        records.update({str(record.id): record for record in db.scalars(
+            select(ExtractedRecord).where(ExtractedRecord.project_id == revision.project_id,
+                                         ExtractedRecord.run_id == UUID(revision.manifest["parse_run_id"]),
+                                         ExtractedRecord.id.in_(ids)),
+        )})
+    result = {}
+    for link in links:
+        key = link["record_id"]
+        record = records.get(key)
+        if (record is None or str(record.evidence_id) != link["evidence_id"]
+                or str(record.source_file_id) != link["source_file_id"]
+                or record.record_type not in {"synthesis", "table_row"}):
+            raise problem("DRAFT_SYNTHESIS_MISMATCH", "A confirmed record is unavailable in the revision")
+        result[key] = record.normalized_payload.get("fields", {})
+    return result
+
+
+def draft_status(db: Session, draft: PatentDraft) -> dict:
+    try:
+        require_approved_markush(db, draft.project_id, draft.approval_id)
+        return {"status": "REVIEW_REQUIRED", "stale_reason": None}
+    except Problem as exc:
+        if exc.status not in {404, 409}:
+            raise
+        return {"status": "STALE", "stale_reason": exc.code}
+
+
+def draft_row(db: Session, project_id: UUID, draft_id: UUID, version: int | None) -> PatentDraft:
+    query = select(PatentDraft).filter_by(project_id=project_id, id=draft_id)
+    if version is not None:
+        query = query.filter_by(version=version)
+    row = db.scalar(query.order_by(PatentDraft.version.desc()).limit(1))
+    if row is None:
+        raise problem("DRAFT_NOT_FOUND", "Draft version does not exist", 404)
+    return row
+
+
+def draft_output(row: PatentDraft, status: dict) -> dict:
+    return {"id": row.id, "run_id": row.id, "version": row.version, "project_id": row.project_id,
+            "approval_id": row.approval_id, "dataset_revision_id": row.dataset_revision_id,
+            "created_at": row.created_at, **status}
+
+
+def list_drafts(db: Session, project_id: UUID, limit: int, offset: int) -> list[dict]:
+    require_project(db, project_id, lock=True)
+    latest = select(PatentDraft.id, func.max(PatentDraft.version).label("version")).where(
+        PatentDraft.project_id == project_id,
+    ).group_by(PatentDraft.id).subquery()
+    rows = list(db.scalars(select(PatentDraft).join(
+        latest, (latest.c.id == PatentDraft.id) & (latest.c.version == PatentDraft.version),
+    ).options(load_only(PatentDraft.project_id, PatentDraft.approval_id,
+                        PatentDraft.dataset_revision_id, PatentDraft.created_at)).order_by(
+        PatentDraft.created_at.desc(), PatentDraft.id,
+    ).limit(limit).offset(offset)))
+    statuses = {}
+    for row in rows:
+        if row.approval_id not in statuses:
+            statuses[row.approval_id] = draft_status(db, row)
+    return [draft_output(row, statuses[row.approval_id]) for row in rows]
+
+
+def get_draft(db: Session, project_id: UUID, draft_id: UUID, version: int | None) -> dict:
+    row = draft_row(db, project_id, draft_id, version)
+    return {**row.payload, **draft_output(row, draft_status(db, row))}
+
+
+def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -> dict:
+    require_project(db, project_id, lock=True)
+    current = draft_row(db, project_id, draft_id, None)
+    require_approved_markush(db, project_id, current.approval_id)
+    if current.version != edit.expected_version:
+        raise problem("STALE_DRAFT_VERSION", "Reload the latest draft version before editing")
+    payload = deepcopy(current.payload)
+    editable = {block["id"]: block for section in payload["sections"] for block in section["blocks"]
+                if block.get("editable")}
+    for key, replacement in edit.blocks.items():
+        if key not in editable:
+            raise problem("DRAFT_BLOCK_READ_ONLY", "Select an editable prose block", 422)
+        block = editable[key]
+        if (len(set(replacement.fact_ids)) != len(replacement.fact_ids)
+                or not set(replacement.fact_ids) <= set(block["allowed_fact_ids"])):
+            raise problem("DRAFT_INVALID_FACT_REFS", "Use the allowed facts for this block", 422)
+        block.update(replacement.model_dump(), review_status="REVIEW_REQUIRED")
+    payload["edit"] = {"based_on_version": current.version, "editor_id": edit.editor_id,
+                       "rationale": edit.rationale, "changed_block_ids": sorted(edit.blocks)}
+    row = PatentDraft(id=current.id, version=current.version + 1, project_id=project_id,
+                      approval_id=current.approval_id, dataset_revision_id=current.dataset_revision_id,
+                      payload=payload)
+    db.add(row)
+    db.flush()
+    return {**payload, **draft_output(row, {"status": "REVIEW_REQUIRED", "stale_reason": None})}
+
+
+class LeaseLost(Exception):
+    pass
+
+
+class DraftWorker(Worker):
+    stage = STAGE
+    implementation = IMPLEMENTATION
+
+    def __init__(self, sessions, storage, *, llm: LLMPort | None = None, **kwargs):
+        super().__init__(sessions, storage, **kwargs)
+        self.llm = llm
+
+    def run_once(self) -> bool:
+        attempt = self.claim()
+        if attempt is None:
+            return False
+        renew_at = monotonic() + self.lease.total_seconds() / 8
+
+        def checkpoint():
+            nonlocal renew_at
+            if monotonic() >= renew_at:
+                if not self.renew(attempt):
+                    raise LeaseLost
+                renew_at = monotonic() + self.lease.total_seconds() / 8
+
+        def require_inputs(db: Session) -> tuple[ApprovedMarkush, dict[str, ContextBundle]]:
+            approved = require_approved_markush(db, attempt.project_id, settings.approval_id)
+            contexts = contexts_for(db, attempt.project_id, settings)
+            if context_hashes(contexts) != attempt.config["context_hashes"]:
+                raise problem("DRAFT_CONTEXT_CHANGED", "Queue generation against current context")
+            return approved, contexts
+
+        try:
+            settings = DraftRequest.model_validate(attempt.config["request"])
+            with self.sessions.begin() as db:
+                approved, contexts = require_inputs(db)
+                approval = approved.approval
+                revision = db.get(DatasetRevision, approval.dataset_revision_id)
+                manifest = revision.manifest
+                if (digest(manifest) != revision.input_hash or manifest["source_versions"] != attempt.inputs
+                        or attempt.config["template_version"] != TEMPLATE_VERSION):
+                    raise problem("DRAFT_INPUT_VERSION_MISMATCH", "Queue generation with current inputs")
+                validation = db.get(Job, approval.validation_id).result
+                checked = next(item for item in validation["variants"]
+                               if item["variant_id"] == str(approval.variant_id))
+                ids = tuple(map(str, approved.compound_ids))
+                synthesis = pinned_synthesis(db, revision, set(ids))
+            for source in attempt.inputs:
+                checkpoint()
+                self.storage.verify(source["storage_key"], source["sha256"], source["size"])
+            payload = build_draft(approved.model, ids, str(approval.id), manifest, checked["coverage"],
+                                  validation["evidence"], synthesis, settings, contexts, checkpoint)
+            requested_model = attempt.config["llm_version"]
+            if settings.suggest_prose:
+                suggestion = None
+                if self.llm is not None and self.llm.version == requested_model:
+                    suggestion = summary_suggestion(self.llm, settings.language,
+                                                    CAPTIONS[settings.language]["formula"])
+                if suggestion is None:
+                    payload["issues"].append({"code": "DRAFT_PROSE_SUGGESTION_UNAVAILABLE"})
+                else:
+                    payload["prose_suggestions"] = [suggestion]
+            payload.update(config=attempt.config, generator_version=self.implementation,
+                           approved_variant_id=str(approval.variant_id), variant_hash=approval.variant_hash,
+                           validation_id=str(approval.validation_id))
+
+            def publish(db):
+                require_inputs(db)
+                db.add(PatentDraft(id=attempt.job_id, version=1, project_id=attempt.project_id,
+                                   approval_id=approval.id, dataset_revision_id=approval.dataset_revision_id,
+                                   payload=payload))
+
+            if self.renew(attempt):
+                self.finish(attempt, {"draft_id": str(attempt.job_id), "version": 1,
+                                      "dataset_revision_id": str(approval.dataset_revision_id)},
+                            publish=publish)
+        except LeaseLost:
+            return True
+        except Problem as exc:
+            self.finish(attempt, None, exc)
+        except Exception as exc:
+            logger.error("Patent draft generation failed (%s)", type(exc).__name__)
+            self.finish(attempt, None, problem("DRAFT_GENERATION_FAILED", "Draft generation failed", 500))
+        return True

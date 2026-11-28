@@ -32,6 +32,8 @@ from backend.app.matching import MatchSettings, enqueue_match
 from backend.app.matching_rules import Relation, Status
 from backend.app.parsing import enqueue_parse, record_output, record_query, require_parse_run
 from backend.app.parsing_types import ParseSettings
+from backend.app.patent_drafts import edit_draft, enqueue_draft, get_draft, list_drafts
+from backend.app.patent_types import DraftEdit, DraftRequest
 from backend.app.storage import LocalStorage
 
 
@@ -366,6 +368,31 @@ def create_app(
     def markush_decision(project_id: UUID, variant_id: UUID, body: ReviewInput):
         with sessions.begin() as db:
             return save_review(db, project_id, variant_id, body)
+
+    drafts_path = "/projects/{project_id}/drafts"
+
+    @app.post(drafts_path, status_code=202, response_model=RunOutput)
+    def create_draft(project_id: UUID, body: DraftRequest, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_draft(db, project_id, body, llm_version=extractor_version)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get(drafts_path)
+    def drafts(project_id: UUID, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+        with sessions() as db:
+            return list_drafts(db, project_id, limit, offset)
+
+    @app.get(drafts_path + "/{draft_id}")
+    def draft(project_id: UUID, draft_id: UUID, version: int | None = Query(None, ge=1)):
+        with sessions() as db:
+            return get_draft(db, project_id, draft_id, version)
+
+    @app.patch(drafts_path + "/{draft_id}", status_code=201)
+    def revise_draft(project_id: UUID, draft_id: UUID, body: DraftEdit):
+        with sessions.begin() as db:
+            return edit_draft(db, project_id, draft_id, body)
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

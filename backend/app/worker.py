@@ -118,6 +118,7 @@ def main() -> None:
     from backend.app.markush_validation import MarkushValidationWorker
     from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
+    from backend.app.patent_drafts import DraftWorker
     from backend.app.runtime import runtime
 
     logging.basicConfig(level=logging.INFO)
@@ -131,6 +132,7 @@ def main() -> None:
         ContextWorker(sessions, storage, llm=extractor, embeddings=configured_embeddings()),
         MarkushWorker(sessions, storage),
         MarkushValidationWorker(sessions, storage),
+        DraftWorker(sessions, storage, llm=extractor),
     )
     while True:
         try:

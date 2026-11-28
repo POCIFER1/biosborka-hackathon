@@ -577,7 +577,7 @@ def test_context_review_search_approval_history_and_conflicts(setup):
 
 
 
-def prepare_markush_analysis(setup, *, extra_record=False):
+def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False):
     from rdkit import Chem
 
     client, sessions, storage = setup
@@ -587,18 +587,37 @@ def prepare_markush_analysis(setup, *, extra_record=False):
         for smiles, code in [("Fc1ncc(C)cc1", "A"), ("Clc1ncc(O)cc1", "B")]
     ).encode()
     assert upload(client, pid, "series.sdf", sdf).status_code == 201
+    parse_files = {
+        "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
+    }
+    match_files = {}
     if extra_record:
         assert upload(client, pid, "results.csv", b"id,value\nX,2\n").status_code == 201
+        parse_files["results.csv"] = {"table": {"namespace": "chem",
+                                                "columns": {"id": "id", "value": "value"}}}
+        match_files["results.csv"] = {"role": "result_for_compound", "compound_namespace": "chem"}
+    if draft_records:
+        assert upload(client, pid, "activity.csv", (
+            b"code,value,endpoint,assay,unit,protocol\nA,<=10,IC50,assay-A,uM,P-A\n"
+            b"UNKNOWN,5,IC50,assay-A,uM,P-A\n"
+        )).status_code == 201
+        assert upload(client, pid, "methods.csv", (
+            b"code,procedure,analysis\nA,Procedure S,Characterization C\n"
+        )).status_code == 201
+        parse_files["activity.csv"] = {"table": {"namespace": "chem", "columns": {
+            "id": "code", "value": "value", "endpoint": "endpoint", "assay_id": "assay",
+            "unit": "unit", "protocol_ref": "protocol",
+        }}}
+        parse_files["methods.csv"] = {"table": {"namespace": "chem", "columns": {
+            "id": "code", "steps": "procedure", "characterization": "analysis",
+        }}}
+        match_files["activity.csv"] = {"role": "result_for_compound"}
+        match_files["methods.csv"] = {"role": "synthesis"}
     intake = enqueue(client, pid)["id"]
     assert Worker(sessions, storage).run_once()
-    parsed = client.post(f"/runs/{intake}/parse", json={"files": {
-        "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
-        "results.csv": {"table": {"namespace": "chem", "columns": {"id": "id", "value": "value"}}},
-    }}).json()["id"]
+    parsed = client.post(f"/runs/{intake}/parse", json={"files": parse_files}).json()["id"]
     assert ParseWorker(sessions, storage).run_once()
-    match = client.post(f"/runs/{parsed}/match", json={"files": {
-        "results.csv": {"role": "result_for_compound", "compound_namespace": "chem"},
-    }}).json()["id"]
+    match = client.post(f"/runs/{parsed}/match", json={"files": match_files}).json()["id"]
     assert MatchWorker(sessions, storage).run_once()
     records = client.get(f"/runs/{parsed}/records").json()
     compounds = [row["id"] for row in records if row["record_type"] == "structure"]
@@ -726,6 +745,97 @@ def test_markush_approval_checks_reports_versions_and_scope(setup):
     with sessions.begin() as db, pytest.raises(Problem) as err:
         require_approved_markush(db, UUID(pid), UUID(active))
     assert err.value.code == "MARKUSH_RUN_SUPERSEDED"
+
+
+@pytest.mark.parametrize("setup", [8192], indirect=True)
+def test_patent_draft_worker_api_versions_and_stale_approval(setup):
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, compounds = prepare_markush_analysis(setup, draft_records=True)
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"/projects/{pid}/analyses/{aid}/markush",
+                      json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"/projects/{pid}/markush-variants", params={"run_id": run}).json()
+    variant = variants["variants"][0]["id"]
+    validation = client.post(f"/projects/{pid}/markush-runs/{run}/validation").json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    decision_url = f"/projects/{pid}/markush-variants/{variant}/decision"
+    decision = {"decision": "APPROVE", "expected_version": 0, "validation_id": validation,
+                "reviewer_id": "expert", "rationale": "Checked the synthetic series"}
+    approval = client.post(decision_url, json=decision)
+    assert approval.status_code == 201, approval.text
+
+    other = project(client)
+    listing = f"/projects/{pid}/drafts"
+    request = {
+        "approval_id": approval.json()["id"], "suggest_prose": True,
+        "activity_profiles": [{"assay_id": "assay-A", "endpoint": "IC50", "unit": "uM", "bands": [
+            {"label": "A", "upper": "10"}, {"label": "B", "lower": "10", "lower_inclusive": True},
+        ]}],
+    }
+    assert client.post(listing.replace(pid, other), json=request).status_code == 404
+    queued = client.post(listing, json=request)
+    assert queued.status_code == 202, queued.text
+    job_id = queued.json()["id"]
+    assert client.post(listing, json=request).json()["id"] == job_id
+    detail = f"{listing}/{job_id}"
+    assert client.get(detail).status_code == 404
+    worker = DraftWorker(sessions, storage)
+    assert worker.run_once()
+    job = client.get(f"/runs/{job_id}").json()
+    assert job["status"] == "SUCCEEDED", job
+    assert client.post(listing, json=request).status_code == 200
+    original = client.get(detail).json()
+    assert original["numbering_map"] == dict(zip(sorted(compounds), [1, 2], strict=True))
+    assert original["version"] == 1
+    assert original["dataset_revision_id"] == approval.json()["dataset_revision_id"]
+    assert {"code": "DRAFT_PROSE_SUGGESTION_UNAVAILABLE"} in original["issues"]
+    examples = original["sections"][2]["blocks"]
+    result, = examples[-1]["rows"]
+    assert result["raw_value"] == "<=10" and result["category"]["status"] == "INDETERMINATE"
+    assert result["assay"]["protocol_ref"] == "P-A"
+    compound_example = next(row for row in examples if row.get("compound_id") == result["compound_id"])
+    assert compound_example["patent_number"] == result["patent_number"]
+    assert compound_example["records"] == [{"steps": "Procedure S", "characterization": "Characterization C"}]
+    fact = original["fact_map"][result["fact_id"]]
+    assert all(original["evidence"][key]["locator"] for key in fact["evidence_ids"])
+    assert client.get(detail.replace(pid, other)).status_code == 404
+    assert client.post(listing, json=request | {"external_sections": {"BACKGROUND": str(uuid4())}}
+                       ).json()["detail"]["code"] == "DRAFT_CONTEXT_DISABLED"
+
+    edit = {"expected_version": 1, "editor_id": "expert", "rationale": "Clarified the wording",
+            "blocks": {"summary-intro": {"text": "Compounds of Formula (I) are described.",
+                                         "fact_ids": ["formula"]}}}
+    assert client.patch(detail, json=edit | {"blocks": {"claim-1": {
+        "text": "Expanded claim", "fact_ids": ["formula"],
+    }}}).status_code == 422
+    assert client.patch(detail, json=edit | {"blocks": {"summary-intro": {
+        "text": "Expanded claim", "fact_ids": ["wrong"],
+    }}}).status_code == 422
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        edits = list(pool.map(lambda _: client.patch(detail, json=edit), range(2)))
+    assert sorted(response.status_code for response in edits) == [201, 409]
+    updated = client.get(detail).json()
+    assert updated["version"] == 2 and updated["claims"] == original["claims"]
+    assert updated["fact_map"] == original["fact_map"]
+    assert updated["sections"][0]["blocks"][0]["text"] == edit["blocks"]["summary-intro"]["text"]
+    assert client.get(detail, params={"version": 1}).json() == original
+    assert [item["version"] for item in client.get(listing).json()] == [2]
+
+    waiting = client.post(listing, json=request | {"language": "ru"}).json()["id"]
+    assert client.post(decision_url, json=decision | {
+        "decision": "REQUEST_CHANGES", "expected_version": 1,
+    }).status_code == 201
+    assert client.get(detail).json()["status"] == "STALE"
+    assert client.patch(detail, json=edit | {"expected_version": 2}).status_code == 409
+    assert client.post(listing, json=request).status_code == 409
+    assert worker.run_once()
+    assert client.get(f"/runs/{waiting}").json()["error"]["code"] == "MARKUSH_APPROVAL_INACTIVE"
+    assert client.get(f"{listing}/{waiting}").status_code == 404
 
 
 @pytest.mark.parametrize("setup", [8192], indirect=True)

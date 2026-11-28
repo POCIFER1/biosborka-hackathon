@@ -5,6 +5,8 @@ from http.client import HTTPConnection, HTTPException
 from backend.app.knowledge_types import GUIDANCE_PROMPT
 from backend.app.knowledge_types import PROMPT_VERSION as GUIDANCE_VERSION
 from backend.app.parse_documents import PROMPT_VERSION
+from backend.app.patent_prose import PROMPT as DRAFT_PROMPT
+from backend.app.patent_prose import PROMPT_VERSION as DRAFT_VERSION
 
 SYSTEM_PROMPT = (
     "Extract candidate synthesis, characterization, assay and identifier cross-reference "
@@ -44,7 +46,8 @@ class OllamaExtractor:
         self.version = f"ollama:{model}"
 
     def extract(self, *, text: str, schema: dict, prompt_version: str) -> str:
-        prompt = {PROMPT_VERSION: SYSTEM_PROMPT, GUIDANCE_VERSION: GUIDANCE_PROMPT}.get(prompt_version)
+        prompt = {PROMPT_VERSION: SYSTEM_PROMPT, GUIDANCE_VERSION: GUIDANCE_PROMPT,
+                  DRAFT_VERSION: DRAFT_PROMPT}.get(prompt_version)
         if prompt is None:
             raise ValueError("Unrecognized extraction prompt")
         options = {"temperature": 0}

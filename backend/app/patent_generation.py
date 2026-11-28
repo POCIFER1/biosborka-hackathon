@@ -1,0 +1,240 @@
+from base64 import b64encode
+from collections import defaultdict
+from collections.abc import Callable
+
+from rdkit import Chem, rdBase
+from rdkit.Chem import rdDepictor
+from rdkit.Chem.Draw import rdMolDraw2D
+
+from backend.app.activity_categories import classify
+from backend.app.domain import Problem
+from backend.app.knowledge_types import ContextBundle
+from backend.app.markush_support import evidence_ids
+from backend.app.markush_types import MarkushModel
+from backend.app.patent_types import STAGE, DraftRequest
+
+CAPTIONS = {
+    "en": {"summary": "The disclosure concerns compounds of Formula (I).",
+           "description": "Formula (I) defines the following family of compounds.",
+           "examples": "The following examples describe individual compounds.",
+           "formula": "Formula (I)", "compound": "Compound",
+           "markush": "A compound of Formula (I), as defined below.",
+           "species": "The compound of claim {parent}, wherein the compound is Compound {number}, "
+                      "having the structure identified by {structure}.",
+           "observed": "Only the listed joint combinations are admitted, subject to the exclusions.",
+           "combined": "The listed substituents may be combined subject to the exclusions and "
+                       "stereochemical constraints shown below.",
+           "stereo": "Retain the stereochemistry of the core and substituents. Combinations "
+                     "with unassigned stereochemistry are limited to observed structures.",
+           "site": "{site} is connected by a {bond} bond and is selected from {members}.",
+           "permitted": "Joint combinations", "excluded": "Excluded combinations",
+           "stereo_reference": "Observed combinations for the stereochemical rule",
+           "bio": "Biological evaluation", "result": "Experimental results"},
+    "ru": {"summary": "Описано семейство соединений формулы (I).",
+           "description": "Формула (I) определяет следующее семейство соединений.",
+           "examples": "В следующих примерах описаны отдельные соединения.",
+           "formula": "Формула (I)", "compound": "Соединение",
+           "markush": "Соединение формулы (I), определённой ниже.",
+           "species": "Соединение по пункту {parent}, представляющее собой соединение {number} "
+                      "со структурой {structure}.",
+           "observed": "Допустимы только перечисленные сочетания с учётом исключений.",
+           "combined": "Перечисленные заместители могут сочетаться с учётом приведённых ниже "
+                       "исключений и стереохимических ограничений.",
+           "stereo": "Стереохимия ядра и заместителей сохраняется. Сочетания с неопределённой "
+                     "стереохимией ограничены наблюдавшимися структурами.",
+           "site": "Заместитель {site} присоединён связью типа {bond} и выбран из {members}.",
+           "permitted": "Совместные сочетания", "excluded": "Исключённые сочетания",
+           "stereo_reference": "Наблюдавшиеся сочетания для правила стереохимии",
+           "bio": "Биологическая оценка", "result": "Экспериментальные результаты"},
+}
+CONFIRMED = {"CONFIRMED_ALGORITHMIC", "CONFIRMED_EXPERT"}
+MATCH_FIELDS = {"id", "compound_id", "product_id", "series", "identifier", "reference",
+                "sample_id", "smiles"}
+
+
+def selected_synthesis(manifest: dict, compound_ids: set[str]) -> list[dict]:
+    return sorted((link for link in manifest["links"]
+                   if link["relation"] == "SYNTHESIS_OF" and link["status"] in CONFIRMED
+                   and link["target_id"] in compound_ids), key=lambda link: link["record_id"])
+
+
+def depict(smiles: str) -> str:
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(smiles)
+    if mol is None or not mol.GetNumAtoms():
+        raise Problem("DRAFT_INVALID_STRUCTURE", "Cannot depict the pinned structure", 409,
+                      stage=STAGE)
+    rdDepictor.Compute2DCoords(mol, canonOrient=True, forceRDKit=True)
+    drawer = rdMolDraw2D.MolDraw2DCairo(380, 260)
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    return b64encode(drawer.GetDrawingText()).decode("ascii")
+
+
+def block(key: str, kind: str, refs: list[str], **content) -> dict:
+    return {"id": key, "kind": kind, "fact_ids": refs, **content}
+
+
+def prose(key: str, refs: list[str], text: str) -> dict:
+    return block(key, "prose", refs, text=text, editable=True, allowed_fact_ids=refs)
+
+
+def formula_definition(model: MarkushModel, captions: dict) -> dict:
+    return {
+        "caption": captions["formula"], "core_smarts": model.source_core_smarts,
+        "core_smiles": model.mapped_core_smiles, "sites": model.model_dump(mode="json")["sites"],
+        "groups": model.group_definitions,
+        "classes": [{"name": item.name, "site": item.site, "smarts": item.smarts,
+                     "members": item.members} for item in model.classes],
+        "permitted_combinations": model.observed_combinations if model.level == "A" else None,
+        "exclusions": [item.groups for item in model.exclusions],
+        "combination_rule": captions["observed" if model.level == "A" else "combined"],
+        "stereo_policy": model.stereo_policy, "stereo_description": captions["stereo"],
+        "stereo_reference_combinations": model.observed_combinations,
+    }
+
+
+def definition_text(definition: dict, captions: dict) -> str:
+    lines = [f"{definition['caption']} ({definition['core_smiles']})."]
+    lines.extend(captions["site"].format(site=site, bond=data["bond"],
+                                         members=", ".join(definition["groups"][site]))
+                 for site, data in definition["sites"].items())
+    lines.append(definition["combination_rule"])
+    for field, label in (("permitted_combinations", "permitted"), ("exclusions", "excluded")):
+        if combinations := definition[field]:
+            lines.append(f"{captions[label]} ({format_combinations(combinations)}).")
+    lines.append(definition["stereo_description"])
+    if definition["permitted_combinations"] is None:
+        combinations = format_combinations(definition["stereo_reference_combinations"])
+        lines.append(f"{captions['stereo_reference']} ({combinations}).")
+    return "\n".join(lines)
+
+
+def format_combinations(combinations: list[dict]) -> str:
+    return " | ".join(", ".join(f"{site}={fragment}" for site, fragment in sorted(row.items()))
+                      for row in combinations)
+
+
+def build_draft(
+    model: MarkushModel, approved_ids: tuple[str, ...], approval_id: str,
+    manifest: dict, approved_coverage: list[dict], sources: dict, synthesis_records: dict,
+    settings: DraftRequest, contexts: dict[str, ContextBundle], checkpoint: Callable[[], None],
+) -> dict:
+    captions = CAPTIONS[settings.language]
+    ordered = sorted(approved_ids)
+    numbers = {key: number for number, key in enumerate(ordered, 1)}
+    structures = {item["compound_id"]: item for item in manifest["compounds"]}
+    covered = {row["compound_id"] for row in approved_coverage if row["status"] == "MATCH"}
+    if not ordered or len(numbers) != len(ordered) or set(ordered) - (structures.keys() & covered):
+        raise Problem("DRAFT_INVALID_SERIES", "Approved coverage does not match the pinned series",
+                      409, stage=STAGE)
+
+    facts, issues, examples, biological = {}, [], [], []
+    used_evidence = set()
+
+    def fact(key: str, kind: str, refs: list[str], **data) -> str:
+        if not refs or set(refs) - sources.keys():
+            raise Problem("DRAFT_MISSING_EVIDENCE", "A draft fact lacks pinned evidence", 409,
+                          stage=STAGE)
+        facts[key] = {"kind": kind, "evidence_ids": refs, **data}
+        used_evidence.update(refs)
+        return key
+
+    structure_refs = evidence_ids([ref for key in ordered for ref in structures[key]["sources"]])
+    rule_refs = [str(key) for rule in [*model.classes, *model.exclusions]
+                 for key in rule.approval.evidence_ids]
+    formula_key = fact("formula", "approved_markush", sorted(set(structure_refs + rule_refs)),
+                       approval_id=approval_id, model=model.model_dump(mode="json"))
+    definition = formula_definition(model, captions)
+    formula_text = definition_text(definition, captions)
+    claims = [{"id": "claim-1", "number": 1, "kind": "MARKUSH", "dependency_ids": [],
+               "fact_ids": [formula_key], "text": f"{captions['markush']}\n{formula_text}",
+               "definition": definition}]
+    summary = [prose("summary-intro", [formula_key], captions["summary"])]
+    detail = [prose("description-intro", [formula_key], captions["description"]),
+              block("formula-definition", "formula", [formula_key], definition=definition,
+                    text=formula_text, image_png=depict(model.mapped_core_smiles))]
+
+    profiles = {(p.assay_id, p.endpoint, p.unit): p for p in settings.activity_profiles}
+    synthesis = defaultdict(list)
+    for link in selected_synthesis(manifest, set(ordered)):
+        record_id = link["record_id"]
+        fields = synthesis_records[record_id]
+        if fields := {key: value for key, value in fields.items()
+                      if key not in MATCH_FIELDS and value is not None and value != ""}:
+            ref = fact(f"synthesis:{record_id}", "synthesis", evidence_ids([link]),
+                       record_id=record_id, compound_id=link["target_id"], fields=fields)
+            synthesis[link["target_id"]].append(ref)
+
+    compound_refs = []
+    for key in ordered:
+        checkpoint()
+        number, structure = numbers[key], structures[key]
+        smiles = structure["graph"]
+        ref = fact(f"structure:{key}", "structure", evidence_ids(structure["sources"]),
+                   compound_id=key, patent_number=number, smiles=smiles)
+        compound_refs.append(ref)
+        examples.append(block(f"example:{key}", "compound", [ref, *synthesis[key]],
+                              compound_id=key, patent_number=number, smiles=smiles,
+                              caption=f"{captions['compound']} {number}", image_png=depict(smiles),
+                              records=[facts[item]["fields"] for item in synthesis[key]]))
+        claims.append({"id": f"claim-{number + 1}", "number": number + 1, "kind": "SPECIES",
+                       "dependency_ids": ["claim-1"], "fact_ids": [formula_key, ref],
+                       "compound_id": key, "patent_number": number, "structure": smiles,
+                       "text": captions["species"].format(parent=1, number=number, structure=smiles)})
+        if not synthesis[key]:
+            issues.append({"code": "NO_CONFIRMED_SYNTHESIS", "compound_id": key})
+        observations = manifest["observations"].get(key, [])
+        if not observations:
+            issues.append({"code": "NO_CONFIRMED_ACTIVITY", "compound_id": key})
+        for item in sorted(observations, key=lambda row: row["record_id"]):
+            result = {**item, "patent_number": number, "compound_id": key,
+                      "category": classify(item, profiles)}
+            result_ref = fact(f"activity:{item['record_id']}", "assay_result", evidence_ids([item]),
+                              observation=result)
+            biological.append({"fact_id": result_ref, **result})
+
+    summary.append(block("summary-compounds", "compound_index", compound_refs,
+                         patent_numbers=list(numbers.values())))
+    detail.append(block("description-compounds", "compound_index", compound_refs,
+                        patent_numbers=list(numbers.values())))
+    if biological:
+        refs = [item["fact_id"] for item in biological]
+        evaluations = [assay for assay in (item["assay"] for item in biological) if assay.get("endpoint")]
+        if evaluations:
+            summary.append(block("summary-assays", "assay_context", [item["fact_id"] for item
+                                 in biological if item["assay"].get("endpoint")],
+                                 caption=captions["bio"], assays=unique_assays(evaluations)))
+        examples.append(block("activity-table", "activity_table", refs,
+                              caption=captions["result"], rows=biological))
+    issues.append({"code": "NO_APPROVED_USE_CLAIM"})
+    examples.insert(0, prose("examples-intro", compound_refs, captions["examples"]))
+
+    sections = []
+    for name, context in contexts.items():
+        excerpts = []
+        for citation in context.citations:
+            key = f"external:{context.run_id}:{citation.fragment_id}:{citation.start}"
+            value = citation.model_dump(mode="json")
+            facts[key] = {"kind": "external_quote", "context_run_id": str(context.run_id),
+                          "corpus": context.corpus.model_dump(mode="json"), "citation": value}
+            excerpts.append(block(f"{name}:{key}", "external_quote", [key], citation=value))
+        sections.append({"name": name, "blocks": excerpts})
+    sections.extend([
+        {"name": "SUMMARY", "blocks": summary},
+        {"name": "DETAILED DESCRIPTION", "blocks": detail},
+        {"name": "EXAMPLES", "blocks": examples},
+        {"name": "CLAIMS", "blocks": [block(claim["id"], "claim", claim["fact_ids"],
+                                           claim_id=claim["id"]) for claim in claims]},
+    ])
+    return {"numbering_order": "compound_id_ascending", "numbering_map": numbers,
+            "sections": sections, "claims": claims, "fact_map": facts,
+            "evidence": {key: sources[key] for key in sorted(used_evidence)}, "issues": issues}
+
+
+def unique_assays(evaluations: list[dict]) -> list[dict]:
+    assays = []
+    for evaluation in evaluations:
+        if evaluation not in assays:
+            assays.append(evaluation)
+    return assays
