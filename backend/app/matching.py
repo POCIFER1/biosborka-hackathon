@@ -16,7 +16,7 @@ from backend.app.parsing_types import Settings
 from backend.app.worker import Worker
 
 STAGE = "match"
-IMPLEMENTATION = "match-v1"
+IMPLEMENTATION = "match-v2"
 
 
 class SourceRules(Settings):
@@ -74,8 +74,10 @@ def to_entry(record: ExtractedRecord, locator: dict, rules: SourceRules) -> Entr
         graph = exact_graph(mol_block=record.raw_payload.get("mol_block"),
                             smiles=payload.get("canonical_isomeric_smiles"))
         return Entry(ref, code=code, structure=True, graph=graph, series=series)
-    if record.record_type in {"diagnostic", "document_text"}:
+    if record.record_type in {"diagnostic", "document_text", "document_image"}:
         return None
+    if record.record_type == "synthesis_stage":
+        return Entry(ref, code=code, role="synthesis", issues=tuple(record.issues))
     if record.record_type != "table_row":
         return Entry(ref, issues=("TEXT_RELATION_REQUIRES_REVIEW",))
 
@@ -141,7 +143,7 @@ class MatchWorker(Worker):
         ).join(SourceFile, SourceFile.id == ExtractedRecord.source_file_id).where(
             ExtractedRecord.project_id == attempt.project_id,
             ExtractedRecord.run_id == parse_id,
-            ExtractedRecord.record_type.not_in(("diagnostic", "document_text")),
+            ExtractedRecord.record_type.not_in(("diagnostic", "document_text", "document_image")),
         ).order_by(SourceFile.original_name, SourceFile.version, ExtractedRecord.ordinal)
         defaults = SourceRules()
         try:

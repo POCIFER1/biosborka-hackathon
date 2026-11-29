@@ -1,10 +1,13 @@
 import io
 import re
+from hashlib import sha256
 from typing import Literal
 from zipfile import BadZipFile
 
 from docx import Document
+from docx.oxml.ns import qn
 from docx.opc.exceptions import OpcError
+from docx.opc.constants import RELATIONSHIP_TYPE
 from docx.text.paragraph import Paragraph
 from lxml.etree import XMLSyntaxError
 from pydantic import Field, ValidationError
@@ -37,7 +40,34 @@ def decode(blob: bytes) -> str:
     return blob.decode(encoding)
 
 
-def document_blocks(blob: bytes, suffix: str):
+def docx_images(element, location, part, assets):
+    for index, image in enumerate(element.iter(qn("a:blip")), 1):
+        locator = {**location, "image": index}
+        relationship_id = image.get(qn("r:embed"))
+        if relationship_id is None:
+            yield locator, diagnostic("DOCX_IMAGE_NOT_EMBEDDED", locator)
+            continue
+        if relationship_id not in assets:
+            relationship = part.rels.get(relationship_id)
+            asset = None
+            if (relationship is not None and not relationship.is_external
+                    and relationship.reltype == RELATIONSHIP_TYPE.IMAGE):
+                target = relationship.target_part
+                asset = {
+                    "relationship_id": relationship_id,
+                    "package_path": str(target.partname).lstrip("/"),
+                    "media_type": target.content_type,
+                    "sha256": sha256(target.blob).hexdigest(),
+                }
+            assets[relationship_id] = asset
+        asset = assets[relationship_id]
+        if asset is None:
+            yield locator, diagnostic("DOCX_IMAGE_RELATIONSHIP_INVALID", locator)
+            continue
+        yield locator, Record("document_image", locator, "", asset)
+
+
+def document_blocks(blob: bytes, suffix: str, *, include_images: bool = False):
     if suffix == ".txt":
         offset = 0
         for index, line in enumerate(decode(blob).splitlines(keepends=True), 1):
@@ -60,19 +90,28 @@ def document_blocks(blob: bytes, suffix: str):
     else:
         document = Document(io.BytesIO(blob))
         paragraph = table = 0
+        assets = {}
         for block in document.iter_inner_content():
             if isinstance(block, Paragraph):
                 paragraph += 1
-                yield {"paragraph": paragraph}, block.text
+                locator = {"paragraph": paragraph}
+                yield locator, block.text
+                if include_images:
+                    yield from docx_images(block._p, locator, document.part, assets)
             else:
                 table += 1
+                inventoried_cells = set()
                 for row, cells in enumerate(block.rows, 1):
                     seen = set()
                     for col, cell in enumerate(cells.cells, 1):
                         if cell._tc in seen:
                             continue
                         seen.add(cell._tc)
-                        yield {"table": table, "row": row, "column": col}, cell.text
+                        locator = {"table": table, "row": row, "column": col}
+                        yield locator, cell.text
+                        if include_images and cell._tc not in inventoried_cells:
+                            inventoried_cells.add(cell._tc)
+                            yield from docx_images(cell._tc, locator, document.part, assets)
 
 
 def validate_field(text: str, item: QuotedField) -> None:
@@ -119,7 +158,7 @@ def parse_document(blob: bytes, suffix: str, extract: bool, llm: LLMPort | None)
         yield diagnostic("TEXT_EXTRACTOR_UNAVAILABLE", {})
     found = False
     try:
-        for locator, block in document_blocks(blob, suffix):
+        for locator, block in document_blocks(blob, suffix, include_images=True):
             if isinstance(block, Record):
                 found = True
                 yield block

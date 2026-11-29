@@ -1,6 +1,8 @@
 import io
 import json
+from base64 import b64decode
 from decimal import Decimal
+from hashlib import sha256
 from zipfile import ZipFile
 
 import pytest
@@ -8,6 +10,7 @@ from docx import Document
 from openpyxl import Workbook
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pydantic import ValidationError
 from rdkit import Chem
 
 from backend.app.local_llm import OllamaExtractor
@@ -155,6 +158,105 @@ def test_document_locations_and_scan_diagnostics():
     assert pages[0].locator == {"page": 1}
     assert pages[1].locator == {"page": 2, "start": 0, "end": len(pages[1].excerpt)}
     assert "Example 04" in pages[1].excerpt
+
+
+def test_docx_keeps_every_embedded_image_occurrence():
+    png = b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+        "/x8AAwMCAO+aJ1kAAAAASUVORK5CYII="
+    )
+    document = Document()
+    document.add_paragraph("Route B-17")
+    paragraph = document.add_paragraph()
+    for _ in range(2):
+        paragraph.add_run().add_picture(io.BytesIO(png))
+    table = document.add_table(rows=2, cols=1)
+    cell = table.cell(0, 0).merge(table.cell(1, 0))
+    cell.paragraphs[0].add_run().add_picture(io.BytesIO(png))
+    document.add_paragraph("Analytical record")
+    stream = io.BytesIO()
+    document.save(stream)
+
+    records = parse(stream.getvalue(), "routes.docx")
+    images = [record for record in records if record.kind == "document_image"]
+
+    assert [record.kind for record in records if record.kind != "document_text"] == [
+        "document_image", "document_image", "document_image",
+    ]
+    assert [record.locator for record in images] == [
+        {"paragraph": 2, "image": 1},
+        {"paragraph": 2, "image": 2},
+        {"table": 1, "row": 1, "column": 1, "image": 1},
+    ]
+    assert {record.raw["sha256"] for record in images} == {sha256(png).hexdigest()}
+    assert {record.raw["media_type"] for record in images} == {"image/png"}
+    assert len({record.raw["relationship_id"] for record in images}) == 1
+    with ZipFile(stream) as archive:
+        for image in images:
+            assert archive.read(image.raw["package_path"]) == png
+
+
+def test_docx_synthesis_preserves_unscoped_stages_and_reports_missing_markers():
+    document = Document()
+    document.add_paragraph("Work item: final cleanup")
+    document.add_paragraph("Original procedure without a product heading.")
+    document.add_paragraph("Product: 0007-Q")
+    document.add_paragraph("Source paragraph without a stage heading.")
+    stream = io.BytesIO()
+    document.save(stream)
+    config = {
+        "compound_prefix": "Product:", "stage_prefix": "Work item:",
+        "compound_namespace": "project-compounds",
+    }
+    records = parse(stream.getvalue(), "notes.docx", FileSettings(synthesis=config))
+    stage, = [record for record in records if record.kind == "synthesis_stage"]
+    assert stage.locator == {"paragraph": 1}
+    assert stage.issues == ("SYNTHESIS_COMPOUND_UNRESOLVED",)
+    assert stage.raw["fragments"] == [{
+        "locator": {"paragraph": 2}, "text": "Original procedure without a product heading.",
+    }]
+    assert [record.locator for record in records if record.kind == "diagnostic"] == [
+        {"paragraph": 4},
+    ]
+    config["stage_prefix"] = "Unrecognized heading:"
+    records = parse(stream.getvalue(), "notes.docx", FileSettings(synthesis=config))
+    assert any("SYNTHESIS_STAGE_MARKER_NOT_FOUND" in record.issues for record in records)
+    assert not any(record.kind == "synthesis_stage" for record in records)
+
+
+def test_docx_annotation_rejects_stale_invalid_and_duplicate_assignments():
+    document = Document()
+    document.add_paragraph("Source text without a heading.")
+    document.add_paragraph("Other source text.")
+    stream = io.BytesIO()
+    document.save(stream)
+    blob = stream.getvalue()
+    stage = {"stage_id": "one", "label": "Preparation", "compound_id": "C-04",
+             "procedure": [{"paragraph": 1}]}
+    annotation = {
+        "source_sha256": "0" * 64, "compound_namespace": "sdf",
+        "reviewer_id": "reviewer", "rationale": "Reviewed source passages",
+        "stages": [stage],
+    }
+    records = parse(blob, "notes.docx", FileSettings(synthesis_annotation=annotation))
+    assert [record.issues for record in records if record.issues] == [
+        ("SYNTHESIS_ANNOTATION_SOURCE_CHANGED",),
+    ]
+    assert not any(record.kind == "synthesis_stage" for record in records)
+
+    annotation["source_sha256"] = sha256(blob).hexdigest()
+    other = {**stage, "stage_id": "two", "procedure": [{"paragraph": 2}],
+             "schemes": [{"paragraph": 2, "image": 1}]}
+    annotation["stages"].append(other)
+    records = parse(blob, "notes.docx", FileSettings(synthesis_annotation=annotation))
+    unavailable, = [record for record in records if record.issues]
+    assert unavailable.issues == ("SYNTHESIS_ANNOTATION_LOCATOR_UNAVAILABLE",)
+    assert unavailable.locator == {"paragraph": 2, "image": 1}
+    assert not any(record.kind == "synthesis_stage" for record in records)
+
+    other["procedure"] = [{"paragraph": 1}]
+    with pytest.raises(ValidationError, match="only be assigned once"):
+        FileSettings(synthesis_annotation=annotation)
 
 
 class StubExtractor:

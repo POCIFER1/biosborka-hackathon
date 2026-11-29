@@ -299,6 +299,7 @@ class PatentDraft(Base):
             ["markush_reviews.project_id", "markush_reviews.id", "markush_reviews.dataset_revision_id"],
         ),
         CheckConstraint("version > 0", name="ck_patent_draft_version"),
+        UniqueConstraint("project_id", "id", "version", name="uq_patent_draft_scope"),
         Index("ix_patent_drafts_project", "project_id", "id", "version"),
     )
 
@@ -308,6 +309,26 @@ class PatentDraft(Base):
     approval_id: Mapped[UUID] = mapped_column(Uuid)
     dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
     payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PatentAcceptance(Base):
+    __tablename__ = "patent_acceptances"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "validation_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(
+            ["project_id", "draft_id", "draft_version"],
+            ["patent_drafts.project_id", "patent_drafts.id", "patent_drafts.version"],
+        ),
+    )
+
+    validation_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    draft_id: Mapped[UUID] = mapped_column(Uuid)
+    draft_version: Mapped[int] = mapped_column(Integer)
+    docx_sha256: Mapped[str] = mapped_column(String(64))
+    reviewer_id: Mapped[str] = mapped_column(String(200))
+    rationale: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

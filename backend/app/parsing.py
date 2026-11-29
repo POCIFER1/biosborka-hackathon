@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import PurePosixPath
 from time import monotonic
 from uuid import UUID, uuid4
@@ -14,12 +15,13 @@ from backend.app.intake import digest, require_project
 from backend.app.llm import LLMPort
 from backend.app.parse_documents import PROMPT_VERSION, decode, parse_document
 from backend.app.parse_structures import parse_sdf
+from backend.app.parse_synthesis import annotated_stages, synthesis_stages
 from backend.app.parse_tables import parse_csv, parse_xlsx
 from backend.app.parsing_types import FileSettings, ParseSettings, Record, diagnostic
 from backend.app.worker import Worker
 
 STAGE = "parse"
-IMPLEMENTATION = "parse-v1"
+IMPLEMENTATION = "parse-v4"
 
 
 def parse_original(
@@ -33,6 +35,15 @@ def parse_original(
             yield from parse_sdf(decode(blob), config)
         elif suffix == ".xlsx":
             yield from parse_xlsx(blob, config)
+        elif suffix == ".docx" and (config.synthesis is not None
+                                   or config.synthesis_annotation is not None):
+            inventory = list(parse_document(blob, suffix, False, None))
+            yield from inventory
+            if config.synthesis_annotation is not None:
+                yield from annotated_stages(inventory, config.synthesis_annotation,
+                                            sha256(blob).hexdigest())
+            elif config.synthesis is not None:
+                yield from synthesis_stages(inventory, config.synthesis)
         elif suffix in {".txt", ".docx", ".pdf"}:
             yield from parse_document(blob, suffix, config.extract_facts, llm)
         else:
@@ -64,6 +75,22 @@ def enqueue_parse(
         raise Problem(
             "INVALID_PARSE_CONFIG", "Invalid project parsing settings", stage=STAGE,
         ) from None
+    annotations = {name: settings.synthesis_annotation for name, settings in config.files.items()
+                   if settings.synthesis_annotation is not None}
+    if annotations:
+        sources = db.execute(select(SourceFile.original_name, SourceFile.sha256).where(
+            SourceFile.project_id == intake.project_id,
+            SourceFile.id.in_([UUID(item["id"]) for item in intake.inputs]),
+            SourceFile.original_name.in_(annotations),
+        )).all()
+        for name, annotation in annotations.items():
+            hashes = [source_hash for source_name, source_hash in sources if source_name == name]
+            if hashes != [annotation.source_sha256]:
+                raise Problem(
+                    "SYNTHESIS_ANNOTATION_SOURCE_CHANGED",
+                    f"Select exactly one pinned DOCX version matching the annotation hash: {name}",
+                    409, stage=STAGE,
+                )
     using_extractor = config.defaults.extract_facts or any(
         settings.extract_facts for settings in config.files.values()
     )

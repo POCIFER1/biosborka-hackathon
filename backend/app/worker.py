@@ -119,6 +119,7 @@ def main() -> None:
     from backend.app.matching import MatchWorker
     from backend.app.parsing import ParseWorker
     from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
     from backend.app.runtime import runtime
 
     logging.basicConfig(level=logging.INFO)
@@ -133,6 +134,7 @@ def main() -> None:
         MarkushWorker(sessions, storage),
         MarkushValidationWorker(sessions, storage),
         DraftWorker(sessions, storage, llm=extractor),
+        ExportWorker(sessions, storage),
     )
     while True:
         try:

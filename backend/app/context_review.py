@@ -297,7 +297,8 @@ def verified_target(
     source_record = source_row[0]
     if source_record.record_type != "table_row" and (
         source_record.record_type, relation
-    ) not in {("synthesis", "SYNTHESIS_OF"), ("cross_reference", "ALIAS_OF")}:
+    ) not in {("synthesis", "SYNTHESIS_OF"), ("synthesis_stage", "SYNTHESIS_OF"),
+              ("cross_reference", "ALIAS_OF")}:
         raise problem("INCOMPATIBLE_RELATION", "Relation does not match the source record type")
     target = _registry(db, job, target_id, relation)
     if target is None or target_id == case.record_id:

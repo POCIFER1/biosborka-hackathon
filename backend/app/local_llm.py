@@ -56,7 +56,7 @@ class OllamaExtractor:
             options.update(num_ctx=4096 if len(text) <= 3500 else 12288, num_predict=1600)
             timeout = 55
         payload = _ollama_post(self.port, "/api/chat", {
-            "model": self.model, "stream": False, "think": False, "format": schema,
+            "model": self.model, "stream": False, "think": True, "format": schema,
             "options": options,
             "messages": [
                 {"role": "system", "content": prompt},

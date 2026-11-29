@@ -1,19 +1,24 @@
+import io
 import os
 import sys
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from hashlib import sha256
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from docx import Document
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.api import create_app
-from backend.app.chemical_analysis import AnalysisWorker
+from backend.app.chemical_analysis import AnalysisWorker, snapshot
 from backend.app.db import Evidence, ExtractedRecord, Job, KnowledgeFragment, SourceFile
 from backend.app.knowledge import ContextWorker, enqueue_context
 from backend.app.knowledge_corpus import import_corpus
@@ -439,6 +444,111 @@ def test_matching_worker_publishes_revision_and_evidence(setup):
     ).json()
 
 
+@pytest.mark.parametrize("setup", [65536], indirect=True)
+@pytest.mark.parametrize("mode", ["markers", "annotation"])
+def test_docx_stages_reach_confirmed_snapshot_with_source_locations(setup, mode):
+    from rdkit import Chem
+
+    client, sessions, storage = setup
+    pid = project(client)
+    compound = Chem.MolFromSmiles("CCO")
+    sdf = (Chem.MolToMolBlock(compound) + ">  <CODE>\n00-B\n\n$$$$\n").encode()
+    png = b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+        "/x8AAwMCAO+aJ1kAAAAASUVORK5CYII="
+    )
+    doc = Document()
+    doc.add_paragraph("Product ref: 00-B")
+    doc.add_paragraph("Pathway: alternative")
+    doc.add_paragraph("Operation: beta" if mode == "markers" else "Initial source passage.")
+    doc.add_paragraph("Source conditions, with < 1 mg.")
+    doc.add_paragraph("Diagram: verified placement").add_run().add_picture(io.BytesIO(png))
+    doc.add_paragraph().add_run().add_picture(io.BytesIO(png))
+    doc.add_paragraph("Readout: m/z 123.4")
+    doc.add_paragraph("Operation: alpha" if mode == "markers" else "Another source passage.")
+    doc.add_paragraph("Second source paragraph.")
+    doc.add_paragraph("Product ref: missing")
+    doc.add_paragraph("Operation: separate" if mode == "markers" else "Unmatched source passage.")
+    stream = io.BytesIO()
+    doc.save(stream)
+    assert upload(client, pid, "structures.sdf", sdf).status_code == 201
+    assert upload(client, pid, "routes.docx", stream.getvalue()).status_code == 201
+    intake = enqueue(client, pid)["id"]
+    assert Worker(sessions, storage).run_once()
+    config = {"files": {
+        "structures.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "test"},
+        "routes.docx": {"synthesis": {
+            "compound_prefix": "Product ref:", "route_prefix": "Pathway:",
+            "stage_prefix": "Operation:", "scheme_prefix": "Diagram:",
+            "characterization_prefix": "Readout:", "compound_namespace": "test",
+        }},
+    }}
+    if mode == "annotation":
+        annotation = {
+            "source_sha256": "0" * 64, "compound_namespace": "test",
+            "reviewer_id": "chemist", "rationale": "Checked original order and scheme placement",
+            "stages": [
+                {"stage_id": "second", "label": "alpha", "compound_id": "00-B",
+                 "procedure": [{"paragraph": 9}, {"paragraph": 8}]},
+                {"stage_id": "first", "label": "beta", "compound_id": "00-B",
+                 "route_label": "alternative", "procedure": [{"paragraph": 3}, {"paragraph": 4}],
+                 "characterization": [{"paragraph": 7}], "schemes": [{"paragraph": 5, "image": 1}]},
+                {"stage_id": "unmatched", "label": "separate", "compound_id": "missing",
+                 "procedure": [{"paragraph": 11}]},
+            ],
+        }
+        config["files"]["routes.docx"] = {"synthesis_annotation": annotation}
+        stale = client.post(f"/runs/{intake}/parse", json=config)
+        assert stale.status_code == 409, stale.text
+        annotation["source_sha256"] = sha256(stream.getvalue()).hexdigest()
+    response = client.post(f"/runs/{intake}/parse", json=config)
+    assert response.status_code == 202, response.text
+    parsed = response.json()["id"]
+    assert ParseWorker(sessions, storage).run_once()
+    response = client.post(f"/runs/{parsed}/match", json={})
+    assert response.status_code == 202, response.text
+    assert MatchWorker(sessions, storage).run_once()
+
+    with sessions.begin() as db:
+        job = db.get(Job, UUID(response.json()["id"]), with_for_update=True)
+        manifest = snapshot(db, job).manifest
+
+    from backend.app.patent_generation import selected_synthesis
+
+    stages = selected_synthesis(manifest, {manifest["compounds"][0]["compound_id"]})
+    assert [link["synthesis_stage"]["label"] for link in stages] == ["beta", "alpha"]
+    first = stages[0]["synthesis_stage"]
+    assert first["fragments"][0 if mode == "markers" else 1] == {
+        "locator": {"paragraph": 4}, "text": "Source conditions, with < 1 mg.",
+    }
+    assert first["characterization"] == [
+        {"locator": {"paragraph": 7}, "text": "Readout: m/z 123.4"},
+    ]
+    assert [item["locator"] for item in first["schemes"]] == [{"paragraph": 5, "image": 1}]
+    diagnostics = manifest["source_diagnostics"]
+    assert sum(item["code"] == "SYNTHESIS_SCHEME_UNRESOLVED" for item in diagnostics) == 1
+    if mode == "annotation":
+        assert first["route_label"] == "alternative"
+        assert first["annotation"] == {key: annotation[key] for key in (
+            "source_sha256", "reviewer_id", "rationale",
+        )}
+        assert [fragment["locator"] for fragment in stages[1]["synthesis_stage"]["fragments"]] == [
+            {"paragraph": 8}, {"paragraph": 9},
+        ]
+        assert {item["code"] for item in diagnostics} == {
+            "SYNTHESIS_SCHEME_UNRESOLVED", "SYNTHESIS_TEXT_NOT_ANNOTATED",
+        }
+        assert client.post(f"/runs/{intake}/parse", json=config).json()["id"] == parsed
+        annotation["rationale"] = "Revised justification"
+        revised = client.post(f"/runs/{intake}/parse", json=config)
+        assert revised.status_code == 202 and revised.json()["id"] != parsed
+    else:
+        assert first["route_heading"]["label"] == "alternative"
+        assert len(diagnostics) == 1
+    excluded, = manifest["excluded_links"]
+    assert excluded["status"] == "MISSING"
+
+
 @pytest.mark.parametrize("setup", [4096], indirect=True)
 def test_context_review_search_approval_history_and_conflicts(setup):
     from rdkit import Chem
@@ -577,11 +687,12 @@ def test_context_review_search_approval_history_and_conflicts(setup):
 
 
 
-def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False):
+def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
+                             review_unmatched=False, knowledge_enabled=False, routes=False):
     from rdkit import Chem
 
     client, sessions, storage = setup
-    pid = project(client)
+    pid = knowledge_project(client, True) if knowledge_enabled else project(client)
     sdf = "".join(
         Chem.MolToMolBlock(Chem.MolFromSmiles(smiles)) + f">  <CODE>\n{code}\n\n$$$$\n"
         for smiles, code in [("Fc1ncc(C)cc1", "A"), ("Clc1ncc(O)cc1", "B")]
@@ -591,6 +702,26 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False):
         "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
     }
     match_files = {}
+    if routes:
+        from rdkit.Chem import Draw
+
+        picture = io.BytesIO()
+        Draw.MolToImage(Chem.MolFromSmiles("CCO"), size=(250, 100)).save(picture, format="PNG")
+        png = picture.getvalue()
+        document = Document()
+        document.add_paragraph("Product: A")
+        document.add_paragraph("Stage: First step").add_run().add_picture(io.BytesIO(png))
+        document.add_paragraph("First original procedure.")
+        document.add_paragraph("Measurement: Characterization of first step.")
+        document.add_paragraph("Stage: Second step").add_run().add_picture(io.BytesIO(png))
+        document.add_paragraph("Second original procedure.")
+        stream = io.BytesIO()
+        document.save(stream)
+        assert upload(client, pid, "routes.docx", stream.getvalue()).status_code == 201
+        parse_files["routes.docx"] = {"synthesis": {
+            "compound_prefix": "Product:", "stage_prefix": "Stage:",
+            "characterization_prefix": "Measurement:", "compound_namespace": "chem",
+        }}
     if extra_record:
         assert upload(client, pid, "results.csv", b"id,value\nX,2\n").status_code == 201
         parse_files["results.csv"] = {"table": {"namespace": "chem",
@@ -619,6 +750,14 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False):
     assert ParseWorker(sessions, storage).run_once()
     match = client.post(f"/runs/{parsed}/match", json={"files": match_files}).json()["id"]
     assert MatchWorker(sessions, storage).run_once()
+    if review_unmatched:
+        reviews = f"/projects/{pid}/match-runs/{match}/reviews"
+        missing, = client.get(reviews, params={"status": "MISSING"}).json()
+        decision = client.post(f"{reviews}/{missing['id']}", json={
+            "expected_version": 0, "status": "REJECTED", "reviewer_id": "expert-test",
+            "rationale": "The synthetic measurement has no documented compound link.",
+        })
+        assert decision.status_code == 201, decision.text
     records = client.get(f"/runs/{parsed}/records").json()
     compounds = [row["id"] for row in records if row["record_type"] == "structure"]
     assert len(compounds) == 2
@@ -836,6 +975,211 @@ def test_patent_draft_worker_api_versions_and_stale_approval(setup):
     assert worker.run_once()
     assert client.get(f"/runs/{waiting}").json()["error"]["code"] == "MARKUSH_APPROVAL_INACTIVE"
     assert client.get(f"{listing}/{waiting}").status_code == 404
+
+
+@pytest.mark.parametrize("setup", [1024 * 1024], indirect=True)
+def test_patent_export_after_review_keeps_version_and_provenance(setup, monkeypatch):
+    from hashlib import sha256
+    from io import BytesIO
+
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    from backend.app import patent_docx, patent_exports
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
+
+    client, sessions, storage = setup
+    pid, analysis, _, _ = prepare_markush_analysis(
+        setup, draft_records=True, review_unmatched=True, knowledge_enabled=True, routes=True,
+    )
+    assert AnalysisWorker(sessions, storage).run_once()
+    markush = client.post(f"/projects/{pid}/analyses/{analysis}/markush",
+                          json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"/projects/{pid}/markush-variants", params={"run_id": markush}).json()
+    variant = variants["variants"][0]["id"]
+    markush_check = client.post(f"/projects/{pid}/markush-runs/{markush}/validation").json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    decision_path = f"/projects/{pid}/markush-variants/{variant}/decision"
+    decision = {"decision": "APPROVE", "expected_version": 0, "validation_id": markush_check,
+                "reviewer_id": "chemist", "rationale": "Verified the synthetic formula and its coverage."}
+    approval = client.post(decision_path, json=decision)
+    assert approval.status_code == 201, approval.text
+    drafts = f"/projects/{pid}/drafts"
+    manifest = Path(__file__).resolve().parents[1] / "knowledge/pct/corpus-2026-01-v1.json"
+    with sessions.begin() as db:
+        pct_corpus = import_corpus(db, CorpusInput.model_validate_json(manifest.read_bytes()))
+    context = run_context(client, ContextWorker(sessions, storage), pid, query="Markush practice",
+                          corpus_version_id=str(pct_corpus.id), kind="REGULATION")
+    assert context["status"] == "VERIFIED"
+    assert any(item["locator"].startswith("Annex B(f)") for item in context["citations"])
+    draft_request = {"approval_id": approval.json()["id"]}
+    invalid = client.post(drafts, json=draft_request | {
+        "external_sections": {"BACKGROUND": context["run_id"]},
+    })
+    assert invalid.status_code == 422
+    assert invalid.json()["detail"]["code"] == "DRAFT_REGULATION_IN_SECTION"
+    queued_draft = client.post(drafts, json=draft_request | {
+        "drafting_context_ids": [context["run_id"]],
+    })
+    assert queued_draft.status_code == 202, queued_draft.text
+    draft_id = queued_draft.json()["id"]
+    assert DraftWorker(sessions, storage).run_once()
+    draft = f"{drafts}/{draft_id}"
+    exports = f"{draft}/exports"
+    review = {"reviewer_id": "expert", "rationale": "Checked the exact draft and its sources."}
+    edit = {"expected_version": 1, "editor_id": "expert", "rationale": "Revised summary",
+            "blocks": {"summary-intro": {"text": "{{formula_ref}}", "fact_ids": ["formula"]}}}
+    assert client.patch(draft, json=edit).status_code == 201
+    queued = client.post(exports, json={"expected_version": 2})
+    assert queued.status_code == 202, queued.text
+    blocked = f"{exports}/{queued.json()['id']}"
+    worker = ExportWorker(sessions, storage)
+    assert worker.run_once()
+    result = client.get(blocked).json()
+    assert result["job_status"] == "FAILED", result
+    assert result["report"]["status"] == "BLOCKED"
+    assert result["report"]["issues"][0]["code"] == "UNRESOLVED_PLACEHOLDER"
+    assert client.post(f"{blocked}/acceptance", json=review).status_code == 409
+    assert client.get(f"{blocked}/document").status_code == 409
+
+    edit["expected_version"] = 2
+    text = "Compounds of Formula (I) are described."
+    edit["blocks"]["summary-intro"]["text"] = text
+    assert client.patch(draft, json=edit).status_code == 201
+    assert client.post(exports, json={"expected_version": 2}).status_code == 409
+    request = {"expected_version": 3}
+    early = client.post(exports, json=request | {"request_revision": str(uuid4())})
+    assert early.status_code == 202, early.text
+    early_export = f"{exports}/{early.json()['id']}"
+    original_inputs = patent_exports.completeness_inputs
+
+    def drop_stage_assignment(db, revision):
+        return [
+            (source, config, [row for row in rows if (row["kind"], row["locator"]) !=
+                              ("synthesis_stage", {"paragraph": 5})], matches)
+            for source, config, rows, matches in original_inputs(db, revision)
+        ]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patent_exports, "completeness_inputs", drop_stage_assignment)
+        assert worker.run_once()
+    early_result = client.get(early_export).json()["report"]
+    assert early_result["status"] == "BLOCKED"
+    early_entries = early_result["synthesis_completeness"]["entries"]
+    missing_stage, = [item for item in early_entries if item["kind"] == "stage"
+                      and item["status"] == "DROPPED"]
+    assert missing_stage["first_stage"] == "annotation"
+    assert missing_stage["source_locator"] == {"paragraph": 5}
+    assert any(item["source_locator"] == {"paragraph": 5, "image": 1}
+               and item.get("first_stage") == "annotation" for item in early_entries)
+    assert client.post(f"{early_export}/acceptance", json=review).status_code == 409
+
+    omitted = client.post(exports, json=request | {"request_revision": str(uuid4())})
+    assert omitted.status_code == 202, omitted.text
+    omitted_export = f"{exports}/{omitted.json()['id']}"
+    original_add = patent_docx.add_content
+
+    def drop_second_scheme(doc, content):
+        original_add(doc, (item for item in content if not (
+            isinstance(item, patent_docx.Figure) and item.source
+            and item.source["source_locator"] == {"paragraph": 5, "image": 1}
+        )))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patent_docx, "add_content", drop_second_scheme)
+        assert worker.run_once()
+    omitted_result = client.get(omitted_export).json()
+    assert omitted_result["report"]["status"] == "BLOCKED"
+    issue, = [item for item in omitted_result["report"]["issues"]
+              if item["code"] == "DOCX_SYNTHESIS_SCHEME_MISMATCH"]
+    assert issue["stage_label"] == "Second step"
+    assert issue["first_stage"] == "docx"
+    assert issue["source_locator"] == {"paragraph": 5, "image": 1}
+    assert issue["source_file_id"] and issue["record_id"] and issue["section"] == "EXAMPLES"
+    assert client.post(f"{omitted_export}/acceptance", json=review).status_code == 409
+    assert client.get(f"{omitted_export}/document").status_code == 409
+    scheme, = [item for item in omitted_result["report"]["synthesis_completeness"]["entries"]
+               if item["source_locator"] == {"paragraph": 5, "image": 1}]
+    assert scheme["status"] == "DROPPED" and scheme["first_stage"] == "docx"
+
+    queued = client.post(exports, json=request)
+    assert queued.status_code == 202, queued.text
+    validation = queued.json()["id"]
+    export = f"{exports}/{validation}"
+    assert client.post(exports, json=request).json()["id"] == validation
+    assert client.post(f"{export}/acceptance", json=review).status_code == 409
+    assert worker.run_once()
+    checked = client.get(export).json()
+    report = checked["report"]
+    assert report and report["status"] == "PASSED", checked
+    assert report["synthesis_completeness"]["counts"] == {"RENDERED": 9, "EXCLUDED": 1}
+    assert report["draft_version"] == 3 and report["markush_validation_id"] == markush_check
+    assert report["fact_usage"]["summary-intro"] == ["formula"]
+    assert report["fact_map"] == client.get(draft).json()["fact_map"]
+    assert report["evidence"] == client.get(draft).json()["evidence"]
+    assert report["drafting_references"] == client.get(draft).json()["drafting_references"] == [{
+        "context_run_id": context["run_id"], "corpus": context["corpus"],
+        "citations": context["citations"],
+    }]
+    assert checked["acceptance"] is None
+    assert client.get(f"{export}/document").json()["detail"]["code"] == "EXPORT_ACCEPTANCE_REQUIRED"
+    other = project(client)
+    assert client.get(export.replace(pid, other)).status_code == 404
+    accepted = client.post(f"{export}/acceptance", json=review)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["acceptance"]["docx_sha256"] == report["docx"]["sha256"]
+    assert client.post(f"{export}/acceptance", json=review).json() == accepted.json()
+    assert client.post(f"{export}/acceptance", json=review | {"reviewer_id": "other"}).status_code == 409
+    downloaded = client.get(f"{export}/document")
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.headers["content-disposition"].endswith('-v3.docx"')
+    assert sha256(downloaded.content).hexdigest() == report["docx"]["sha256"]
+    doc = Document(BytesIO(downloaded.content))
+    assert len(doc.inline_shapes) == 5
+    assert [entry["stage_label"] for entry in report["verified_synthesis"]] == [
+        "First step", "Second step",
+    ]
+    assert [p.text for p in doc.paragraphs if p.style.name == "Heading 3"] == [
+        "First step", "Second step",
+    ]
+    paragraphs = doc.paragraphs
+    contents = [p.text for p in paragraphs]
+    assert contents.index("First original procedure.") < contents.index("Scheme 1")
+    assert contents.index("Scheme 1") < contents.index("Second original procedure.")
+    assert contents.index("Second original procedure.") < contents.index("Scheme 2")
+    assert "Measurement: Characterization of first step." in contents
+    for stage, caption in zip(report["verified_synthesis"], ["Scheme 1", "Scheme 2"], strict=True):
+        image, = paragraphs[contents.index(caption) - 1]._p.xpath(".//a:blip")
+        blob = doc.part.related_parts[image.get(qn("r:embed"))].blob
+        assert sha256(blob).hexdigest() == stage["schemes"][0]["expected_sha256"]
+    assert [p.text for p in doc.paragraphs if p.style.name == "Heading 1"] == [
+        "SUMMARY", "DETAILED DESCRIPTION", "EXAMPLES", "CLAIMS", "ABSTRACT",
+    ]
+    assert any(p.text == text for p in doc.paragraphs)
+    assert "Markush Practice" not in "\n".join(p.text for p in doc.paragraphs)
+    assert len(doc.tables[-1].rows) == 2
+    assert doc.tables[-1].cell(1, 2).text == "<=10 uM"
+    assert "Characterization C" in [row.cells[1].text for row in doc.tables[0].rows]
+
+    artifact = storage.root / report["docx"]["sha256"]
+    artifact.write_bytes(bytes(len(downloaded.content)))
+    assert client.get(f"{export}/document").json()["detail"]["code"] == "CHECKSUM_MISMATCH"
+    artifact.write_bytes(downloaded.content)
+    assert client.patch(draft, json=edit | {"expected_version": 3}).status_code == 201
+    assert client.get(f"{export}/document").json()["detail"]["code"] == "STALE_DRAFT_VERSION"
+    assert client.get(export).json() == accepted.json()
+    pending = client.post(exports, json={"expected_version": 4}).json()["id"]
+    assert client.post(decision_path, json=decision | {
+        "decision": "REQUEST_CHANGES", "expected_version": 1,
+    }).status_code == 201
+    assert worker.run_once()
+    invalidated = client.get(f"{exports}/{pending}").json()
+    assert invalidated["report"]["status"] == "BLOCKED"
+    assert invalidated["error"]["code"] == "MARKUSH_APPROVAL_INACTIVE"
 
 
 @pytest.mark.parametrize("setup", [8192], indirect=True)

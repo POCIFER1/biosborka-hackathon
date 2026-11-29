@@ -26,17 +26,22 @@ def problem(code: str, message: str, status: int = 409) -> Problem:
 
 
 def contexts_for(db: Session, project_id: UUID, settings: DraftRequest) -> dict[str, ContextBundle]:
-    if settings.external_sections and not enabled(require_project(db, project_id).config):
+    requested = {name: settings.external_sections[name] for name in ("TECHNICAL FIELD", "BACKGROUND")
+                 if name in settings.external_sections}
+    requested.update({str(run_id): run_id for run_id in settings.drafting_context_ids})
+    if requested and not enabled(require_project(db, project_id).config):
         raise problem("DRAFT_CONTEXT_DISABLED", "External context is disabled for this project")
     contexts = {}
-    for section in ("TECHNICAL FIELD", "BACKGROUND"):
-        if section not in settings.external_sections:
-            continue
-        context = published_context(db, project_id, settings.external_sections[section])
+    for destination, run_id in requested.items():
+        context = published_context(db, project_id, run_id)
         if (context.purpose != "PATENT_DRAFT" or context.status != "VERIFIED"
                 or context.corpus is None or not context.citations):
             raise problem("DRAFT_CONTEXT_UNVERIFIED", "Select verified drafting context", 422)
-        contexts[section] = context
+        if destination in settings.external_sections and any(
+            citation.kind == "REGULATION" for citation in context.citations
+        ):
+            raise problem("DRAFT_REGULATION_IN_SECTION", "Use drafting_context_ids for regulations", 422)
+        contexts[destination] = context
     return contexts
 
 
@@ -50,7 +55,10 @@ def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
     approval = resolved.approval
     revision = db.get(DatasetRevision, approval.dataset_revision_id)
     config = {
-        "request": settings.model_dump(mode="json"), "template_version": TEMPLATE_VERSION,
+        "request": settings.model_dump(
+            mode="json", exclude=None if settings.drafting_context_ids else {"drafting_context_ids"},
+        ),
+        "template_version": TEMPLATE_VERSION,
         "llm_version": llm_version if settings.suggest_prose else None,
         "prompt_version": PROMPT_VERSION if settings.suggest_prose else None,
         "context_hashes": context_hashes(contexts_for(db, project_id, settings)),
@@ -83,7 +91,7 @@ def pinned_synthesis(db: Session, revision: DatasetRevision, compound_ids: set[s
         record = records.get(key)
         if (record is None or str(record.evidence_id) != link["evidence_id"]
                 or str(record.source_file_id) != link["source_file_id"]
-                or record.record_type not in {"synthesis", "table_row"}):
+                or record.record_type not in {"synthesis", "synthesis_stage", "table_row"}):
             raise problem("DRAFT_SYNTHESIS_MISMATCH", "A confirmed record is unavailable in the revision")
         result[key] = record.normalized_payload.get("fields", {})
     return result

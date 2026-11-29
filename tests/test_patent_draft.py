@@ -84,7 +84,7 @@ def fixture_draft(**options):
     variant = generate(data)["variants"][options.pop("variant_index", 0)]
     sources = {identifier(n): {"source_file_id": identifier(n + 100), "locator": {"row": n}}
                for n in (101, 102, 110, 112)}
-    settings = DraftRequest(approval_id=identifier(900), activity_profiles=[PROFILE],
+    settings = DraftRequest(approval_id=identifier(900), activity_profiles=[PROFILE], include_abstract=False,
                             language=options.pop("language", "en"))
     kwargs = dict(model=MarkushModel.model_validate(variant["model"]), approved_ids=(second, first),
                   approval_id=str(settings.approval_id), manifest=manifest,

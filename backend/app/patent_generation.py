@@ -53,9 +53,16 @@ MATCH_FIELDS = {"id", "compound_id", "product_id", "series", "identifier", "refe
 
 
 def selected_synthesis(manifest: dict, compound_ids: set[str]) -> list[dict]:
+    def source_order(link: dict):
+        stage = link.get("synthesis_stage")
+        if stage:
+            position = stage.get("source_order") or stage["heading"]["locator"]["paragraph"]
+            return (1, link["source_file_id"], position)
+        return (0, link["record_id"], 0)
+
     return sorted((link for link in manifest["links"]
                    if link["relation"] == "SYNTHESIS_OF" and link["status"] in CONFIRMED
-                   and link["target_id"] in compound_ids), key=lambda link: link["record_id"])
+                   and link["target_id"] in compound_ids), key=source_order)
 
 
 def depict(smiles: str) -> str:
@@ -66,6 +73,7 @@ def depict(smiles: str) -> str:
                       stage=STAGE)
     rdDepictor.Compute2DCoords(mol, canonOrient=True, forceRDKit=True)
     drawer = rdMolDraw2D.MolDraw2DCairo(380, 260)
+    drawer.drawOptions().useBWAtomPalette()
     drawer.DrawMolecule(mol)
     drawer.FinishDrawing()
     return b64encode(drawer.GetDrawingText()).decode("ascii")
@@ -121,11 +129,13 @@ def build_draft(
     settings: DraftRequest, contexts: dict[str, ContextBundle], checkpoint: Callable[[], None],
 ) -> dict:
     captions = CAPTIONS[settings.language]
-    ordered = sorted(approved_ids)
+    ordered = (list(map(str, settings.compound_order)) if settings.compound_order
+               else sorted(approved_ids))
     numbers = {key: number for number, key in enumerate(ordered, 1)}
     structures = {item["compound_id"]: item for item in manifest["compounds"]}
     covered = {row["compound_id"] for row in approved_coverage if row["status"] == "MATCH"}
-    if not ordered or len(numbers) != len(ordered) or set(ordered) - (structures.keys() & covered):
+    if (not ordered or len(numbers) != len(ordered) or set(ordered) != set(approved_ids)
+            or set(ordered) - (structures.keys() & covered)):
         raise Problem("DRAFT_INVALID_SERIES", "Approved coverage does not match the pinned series",
                       409, stage=STAGE)
 
@@ -205,13 +215,28 @@ def build_draft(
             summary.append(block("summary-assays", "assay_context", [item["fact_id"] for item
                                  in biological if item["assay"].get("endpoint")],
                                  caption=captions["bio"], assays=unique_assays(evaluations)))
+        protocols = [item for item in biological if item["assay"].get("protocol_description")]
+        if protocols:
+            examples.append(block("example-assay-protocols", "assay_protocols",
+                                  [item["fact_id"] for item in protocols],
+                                  caption=captions["bio"],
+                                  assays=unique_assays([item["assay"] for item in protocols])))
         examples.append(block("activity-table", "activity_table", refs,
                               caption=captions["result"], rows=biological))
     issues.append({"code": "NO_APPROVED_USE_CLAIM"})
     examples.insert(0, prose("examples-intro", compound_refs, captions["examples"]))
 
     sections = []
+    drafting_references = []
+    reference_ids = {str(run_id) for run_id in settings.drafting_context_ids}
     for name, context in contexts.items():
+        if name in reference_ids:
+            drafting_references.append({
+                "context_run_id": str(context.run_id),
+                "corpus": context.corpus.model_dump(mode="json"),
+                "citations": [citation.model_dump(mode="json") for citation in context.citations],
+            })
+            continue
         excerpts = []
         for citation in context.citations:
             key = f"external:{context.run_id}:{citation.fragment_id}:{citation.start}"
@@ -227,7 +252,28 @@ def build_draft(
         {"name": "CLAIMS", "blocks": [block(claim["id"], "claim", claim["fact_ids"],
                                            claim_id=claim["id"]) for claim in claims]},
     ])
-    return {"numbering_order": "compound_id_ascending", "numbering_map": numbers,
+    if settings.include_abstract:
+        abstract = (f"This disclosure relates to compounds of Formula (I). "
+                    f"It provides {len(numbers)} individual compounds and identifies the "
+                    "permitted combinations of substituents in Formula (I)."
+                    if settings.language == "en" else
+                    f"Раскрыты соединения формулы (I). Описаны {len(numbers)} отдельных "
+                    "соединений и допустимые сочетания заместителей.")
+        if biological and settings.language == "en":
+            targets = sorted({item["assay"]["target"] for item in biological
+                              if item["assay"].get("target")})
+            if targets:
+                abstract += (" Biological evaluation is described for "
+                             + " and ".join(targets) + ".")
+        sections.append({"name": "ABSTRACT", "blocks": [
+            block("abstract-text", "abstract", [formula_key, *compound_refs,
+                                                 *(item["fact_id"] for item in biological)],
+                  text=abstract),
+        ]})
+    return {"numbering_order": ("configured_order" if settings.compound_order
+                                else "compound_id_ascending"), "numbering_map": numbers,
+            **({"document_title": settings.title} if settings.title else {}),
+            **({"drafting_references": drafting_references} if drafting_references else {}),
             "sections": sections, "claims": claims, "fact_map": facts,
             "evidence": {key: sources[key] for key in sorted(used_evidence)}, "issues": issues}
 

@@ -3,7 +3,7 @@ from decimal import Decimal
 from itertools import combinations
 
 ASSAY_FIELDS = ("assay_id", "target", "endpoint", "method", "conditions")
-ASSAY_CONTEXT = ("species", "cell_line", "protocol_ref")
+ASSAY_CONTEXT = ("species", "cell_line", "protocol_ref", "protocol_description")
 PAIR_LIMIT = 1000
 
 

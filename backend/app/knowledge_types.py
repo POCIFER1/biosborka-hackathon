@@ -35,7 +35,7 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
                   AfterValidator(valid_text)]
 ExcerptText = Annotated[str, Field(min_length=1, max_length=60_000), AfterValidator(valid_text)]
 Quote = Annotated[str, Field(min_length=1, max_length=FRAGMENT_SIZE), AfterValidator(valid_text)]
-SourceKind = Literal["PATENT", "GUIDELINE", "DEFINITION", "EXAMPLE"]
+SourceKind = Literal["PATENT", "GUIDELINE", "DEFINITION", "EXAMPLE", "REGULATION"]
 
 
 def reference_url(value: HttpUrl) -> HttpUrl:

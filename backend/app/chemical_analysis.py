@@ -42,8 +42,10 @@ def build_manifest(matched: Job, rows, diagnostics) -> dict:
             continue
         target_id = str(effective.target_id)
         relation = effective.relation
-        links.append({**ref, "target_id": target_id, "relation": relation,
-                      "status": effective.status})
+        link = {**ref, "target_id": target_id, "relation": relation, "status": effective.status}
+        if relation == "SYNTHESIS_OF" and record.record_type == "synthesis_stage":
+            link["synthesis_stage"] = record.raw_payload
+        links.append(link)
         if relation == "SAME_STRUCTURE":
             if target_id == str(record.id):
                 structures.setdefault(target_id, {"sources": []})["graph"] = (
@@ -77,6 +79,8 @@ def build_manifest(matched: Job, rows, diagnostics) -> dict:
             "assay": assay_context(fields), "replicate": fields.get("replicate"),
             "measurement": payload.get("measurement"), "raw_value": fields.get("value"),
             "raw_unit": fields.get("unit"),
+            **({"source_reference": fields["source_reference"]} if fields.get("source_reference")
+               else {}),
         })
     return {
         "match_run_id": str(matched.id), "parse_run_id": matched.config["parse_run_id"],

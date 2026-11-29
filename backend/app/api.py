@@ -33,6 +33,11 @@ from backend.app.matching_rules import Relation, Status
 from backend.app.parsing import enqueue_parse, record_output, record_query, require_parse_run
 from backend.app.parsing_types import ParseSettings
 from backend.app.patent_drafts import edit_draft, enqueue_draft, get_draft, list_drafts
+from backend.app.patent_docx import DOCX_MEDIA_TYPE
+from backend.app.patent_export_types import ExportAcceptance, ExportRequest
+from backend.app.patent_exports import (
+    accept_export, enqueue_export, export_job, read_export, report_output,
+)
 from backend.app.patent_types import DraftEdit, DraftRequest
 from backend.app.storage import LocalStorage
 
@@ -393,6 +398,38 @@ def create_app(
     def revise_draft(project_id: UUID, draft_id: UUID, body: DraftEdit):
         with sessions.begin() as db:
             return edit_draft(db, project_id, draft_id, body)
+
+    exports_path = drafts_path + "/{draft_id}/exports"
+    export_path = exports_path + "/{validation_id}"
+
+    @app.post(exports_path, status_code=202, response_model=RunOutput)
+    def validate_export(project_id: UUID, draft_id: UUID, body: ExportRequest, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_export(db, project_id, draft_id, body)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    @app.get(export_path)
+    def export_report(project_id: UUID, draft_id: UUID, validation_id: UUID):
+        with sessions() as db:
+            return report_output(db, export_job(db, project_id, draft_id, validation_id))
+
+    @app.post(export_path + "/acceptance")
+    def finalize_export(project_id: UUID, draft_id: UUID, validation_id: UUID,
+                        body: ExportAcceptance):
+        with sessions.begin() as db:
+            return accept_export(db, storage, project_id, draft_id, validation_id, body)
+
+    @app.get(export_path + "/document", response_class=Response,
+             responses={200: {"content": {DOCX_MEDIA_TYPE: {}}}})
+    def download_docx(project_id: UUID, draft_id: UUID, validation_id: UUID):
+        with sessions() as db:
+            content, version = read_export(db, storage, project_id, draft_id, validation_id)
+        return Response(content, media_type=DOCX_MEDIA_TYPE, headers={
+            "Content-Disposition": f'attachment; filename="patent-{draft_id}-v{version}.docx"',
+            "Cache-Control": "no-store",
+        })
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

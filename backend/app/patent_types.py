@@ -9,7 +9,7 @@ from backend.app.parsing_types import Settings
 
 STAGE = "patent_draft"
 IMPLEMENTATION = "patent-draft-v1"
-TEMPLATE_VERSION = "patent-sections-v1"
+TEMPLATE_VERSION = "patent-sections-v2"
 Language = Literal["en", "ru"]
 ExternalSection = Literal["TECHNICAL FIELD", "BACKGROUND"]
 FiniteDecimal = Annotated[Decimal, Field(allow_inf_nan=False)]
@@ -73,8 +73,12 @@ class ActivityProfile(Settings):
 class DraftRequest(Settings):
     approval_id: UUID
     language: Language = "en"
+    title: Label | None = None
+    include_abstract: bool = True
+    compound_order: list[UUID] | None = Field(default=None, min_length=1, max_length=2000)
     activity_profiles: list[ActivityProfile] = Field(default_factory=list, max_length=30)
     external_sections: dict[ExternalSection, UUID] = Field(default_factory=dict)
+    drafting_context_ids: list[UUID] = Field(default_factory=list, max_length=20)
     suggest_prose: bool = False
     request_revision: UUID | None = None
 
@@ -83,6 +87,12 @@ class DraftRequest(Settings):
         keys = {(p.assay_id, p.endpoint, p.unit) for p in self.activity_profiles}
         if len(keys) != len(self.activity_profiles):
             raise ValueError("Duplicate activity profile")
+        return self
+
+    @model_validator(mode="after")
+    def distinct_drafting_contexts(self):
+        if len(set(self.drafting_context_ids)) != len(self.drafting_context_ids):
+            raise ValueError("Duplicate drafting context ID")
         return self
 
 
