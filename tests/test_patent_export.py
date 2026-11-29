@@ -9,16 +9,38 @@ from docx.oxml.ns import qn
 
 from backend.app.domain import Problem
 from backend.app.patent_docx import assemble_docx
+from backend.app.patent_export_types import SynthesisExportIssue
 from backend.app.patent_final_checks import disclosure_gaps, validate_draft
 from backend.app.patent_generation import build_draft
 from backend.app.parsing_types import Record
 from backend.app.synthesis_completeness import audit_source
+from backend.app.synthesis_routes import stage_dependencies
 from test_patent_draft import fixture_draft
 
 
 @pytest.fixture
 def baseline():
     return build_draft(**fixture_draft())
+
+
+@pytest.mark.parametrize(("outputs", "starting", "code"), [
+    (["M1", "M2"], [], "SYNTHESIS_ROUTE_CYCLE"),
+    (["M1", "M1"], [], "SYNTHESIS_MATERIAL_MULTIPLE_PRODUCERS"),
+    (["M1", "M2"], ["M2"], "SYNTHESIS_MATERIAL_ORIGIN_CONFLICT"),
+])
+def test_synthesis_graph_rejects_conflicting_material_origins(outputs, starting, code):
+    stages = {
+        str(i): ({"materials": {"inputs": [incoming], "outputs": [outgoing],
+                                "starting_materials": starting}},
+                 {"record_id": str(i), "source_file_id": "docx", "source_locator": {"paragraph": i}},
+                 [])
+        for i, (incoming, outgoing) in enumerate(zip(["M2", "M1"], outputs, strict=True), 1)
+    }
+    with pytest.raises(SynthesisExportIssue) as error:
+        stage_dependencies(stages)
+    assert error.value.code == code
+    assert error.value.source["source_file_id"] == "docx"
+    assert "source_locator" in error.value.source
 
 
 @pytest.mark.parametrize(("broken", "first_stage"), [

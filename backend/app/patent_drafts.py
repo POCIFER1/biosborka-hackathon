@@ -13,7 +13,7 @@ from backend.app.knowledge import enabled, published_context
 from backend.app.knowledge_types import ContextBundle
 from backend.app.llm import LLMPort
 from backend.app.markush_review import ApprovedMarkush, require_approved_markush
-from backend.app.patent_generation import CAPTIONS, build_draft, selected_synthesis
+from backend.app.patent_generation import CAPTIONS, build_draft, require_formula_depiction, selected_synthesis
 from backend.app.patent_prose import PROMPT_VERSION, summary_suggestion
 from backend.app.patent_types import IMPLEMENTATION, STAGE, TEMPLATE_VERSION, DraftEdit, DraftRequest
 from backend.app.worker import Worker
@@ -52,6 +52,7 @@ def context_hashes(contexts: dict[str, ContextBundle]) -> dict[str, str]:
 def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
                   *, llm_version: str | None = None) -> Job:
     resolved = require_approved_markush(db, project_id, settings.approval_id)
+    require_formula_depiction(resolved.model)
     approval = resolved.approval
     revision = db.get(DatasetRevision, approval.dataset_revision_id)
     config = {

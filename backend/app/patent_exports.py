@@ -23,6 +23,7 @@ from backend.app.patent_types import IMPLEMENTATION as DRAFT_IMPLEMENTATION
 from backend.app.synthesis_completeness import (
     audit_synthesis, completeness_inputs, completeness_issues, completeness_report,
 )
+from backend.app.synthesis_routes import stage_dependencies
 from backend.app.worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -126,8 +127,8 @@ def read_export(
     db: Session, storage: StoragePort, project_id: UUID, draft_id: UUID, validation_id: UUID,
 ) -> tuple[bytes, int]:
     job = require_validated(db, project_id, draft_id, validation_id,
-                            implementations=(IMPLEMENTATION, "patent-export-v3", "patent-export-v2",
-                                             "patent-export-v1"))
+                            implementations=(IMPLEMENTATION, "patent-export-v4", "patent-export-v3",
+                                             "patent-export-v2", "patent-export-v1"))
     accepted = db.get(PatentAcceptance, job.id)
     docx = job.result["docx"]
     if accepted is None or accepted.docx_sha256 != docx["sha256"]:
@@ -220,10 +221,17 @@ class ExportWorker(Worker):
             report["filing_review"] = {"status": "GAPS_FOUND" if gaps else "EXPERT_REVIEW_REQUIRED",
                                        "gaps": gaps}
             stages = load_synthesis_export(manifest, set(ids), self.storage, checkpoint)
+            dependencies = stage_dependencies(stages)
             for source in attempt.inputs:
                 checkpoint()
                 self.storage.verify(source["storage_key"], source["sha256"], source["size"])
-            content = assemble_docx(payload, settings.language, stages=stages)
+            content = assemble_docx(payload, settings.language, stages=stages,
+                                    dependencies=dependencies)
+            if dependencies:
+                report["verified_synthesis_links"] = [
+                    {"record_id": consumer, "material_id": material, "producer_record_id": producer}
+                    for consumer, refs in dependencies.items() for material, producer in refs
+                ]
             if inputs:
                 for entry in trace:
                     if entry["status"] == "PENDING":
@@ -249,6 +257,9 @@ class ExportWorker(Worker):
             return True
         except SynthesisExportIssue as exc:
             first_stage = ("docx" if exc.code.startswith("DOCX_")
+                           else "synthesis_graph" if exc.code.startswith((
+                               "SYNTHESIS_MATERIAL_", "SYNTHESIS_INTERMEDIATE_", "SYNTHESIS_ROUTE_",
+                           ))
                            else "patent_draft" if exc.code.startswith("SYNTHESIS_STAGE_")
                            else "scheme_source" if "SOURCE_UNAVAILABLE" in exc.code
                            or "CHECKSUM_MISMATCH" in exc.code else "docx")
@@ -256,7 +267,8 @@ class ExportWorker(Worker):
                 if (entry["status"] == "PENDING" and entry["record_id"] == exc.source["record_id"]
                         and (entry["kind"] == "stage"
                              or entry["source_locator"] == exc.source["source_locator"])):
-                    entry.update(status="DROPPED", first_stage=first_stage, reason=exc.code)
+                    entry.update(status="UNRESOLVED" if first_stage == "synthesis_graph" else "DROPPED",
+                                 first_stage=first_stage, reason=exc.code)
             if trace:
                 report["synthesis_completeness"] = completeness_report(trace)
             report["issues"].append(critical(exc.code, exc.stage, str(exc),

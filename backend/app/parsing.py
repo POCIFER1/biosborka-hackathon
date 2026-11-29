@@ -21,7 +21,7 @@ from backend.app.parsing_types import FileSettings, ParseSettings, Record, diagn
 from backend.app.worker import Worker
 
 STAGE = "parse"
-IMPLEMENTATION = "parse-v4"
+IMPLEMENTATION = "parse-v5"
 
 
 def parse_original(

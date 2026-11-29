@@ -15,7 +15,7 @@ from backend.app.markush_types import MarkushPort, MarkushSettings
 from backend.app.worker import Worker
 
 STAGE = "markush"
-IMPLEMENTATION = "markush-v1"
+IMPLEMENTATION = "markush-v2"
 logger = logging.getLogger(__name__)
 
 

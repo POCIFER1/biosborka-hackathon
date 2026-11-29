@@ -1,7 +1,10 @@
 from collections.abc import Callable
+from collections import defaultdict
+from hashlib import sha256
 
 from rdkit import Chem, DataStructs, rdBase
 from rdkit.Chem import rdFingerprintGenerator, rdFMCS, rdRGroupDecomposition
+from rdkit.Chem.Scaffolds import MurckoScaffold
 from rdkit.ML.Cluster import Butina
 
 from backend.app.chemical_types import AnalysisSettings, Structure
@@ -41,7 +44,7 @@ def validate_query(query):
     )
 
 
-def attachment_mapping(query, target, labelled, core_atoms, fragments):
+def attachment_mapping(query, target, labelled, core_atoms, fragments, ports=None):
     matches = target.GetSubstructMatches(
         query, uniquify=False, useChirality=True, maxMatches=MATCH_LIMIT,
     )
@@ -67,12 +70,23 @@ def attachment_mapping(query, target, labelled, core_atoms, fragments):
             ):
                 continue
             signature = (frozenset(core), tuple(ranks[match[i]] for i in label_indices))
+            if ports:
+                signature += (tuple(ranks[match[query.GetAtomWithIdx(i).GetNeighbors()[0].GetIdx()]]
+                                    for i in label_indices),)
         else:
             signature = (frozenset(core), tuple(sorted(boundary)))
         fits_row = core == core_atoms and all(
             match[i] in fragments.get(f"R{query.GetAtomWithIdx(i).GetAtomMapNum()}", ())
             for i in label_indices
         )
+        if fits_row and ports:
+            for i in label_indices:
+                atom = query.GetAtomWithIdx(i)
+                port = ports.get(f"R{atom.GetAtomMapNum()}")
+                if port and (match[i] != port["fragment_target_atom"]
+                             or match[atom.GetNeighbors()[0].GetIdx()] != port["core_target_atom"]):
+                    fits_row = False
+                    break
         mappings.setdefault(signature, None)
         if len(mappings) > 1:
             return None
@@ -92,6 +106,117 @@ def part(fragment):
             for atom in fragment.GetAtoms() if atom.GetAtomicNum() == 0
         ],
     }
+
+
+def target_ports(fragment, data, target):
+    atom_indices = [atom.GetIdx() for atom in fragment.GetAtoms() if atom.GetAtomicNum()]
+    target_atoms = data["target_atoms"]
+    target_set = set(target_atoms)
+    if (len(atom_indices) != len(target_atoms) or len(target_set) != len(target_atoms)
+            or any(not 0 <= index < target.GetNumAtoms() for index in target_atoms)):
+        return None
+    mapping = dict(zip(atom_indices, target_atoms, strict=True))
+    for i, j in mapping.items():
+        left, right = fragment.GetAtomWithIdx(i), target.GetAtomWithIdx(j)
+        if (left.GetAtomicNum(), left.GetIsotope(), left.GetFormalCharge()) != (
+            right.GetAtomicNum(), right.GetIsotope(), right.GetFormalCharge(),
+        ):
+            return None
+    internal = set()
+    for bond in fragment.GetBonds():
+        left, right = mapping.get(bond.GetBeginAtomIdx()), mapping.get(bond.GetEndAtomIdx())
+        if left is not None and right is not None:
+            original = target.GetBondBetweenAtoms(left, right)
+            if original is None or original.GetBondType() != bond.GetBondType():
+                return None
+            internal.add(original.GetIdx())
+    if internal != {bond.GetIdx() for bond in target.GetBonds()
+                    if bond.GetBeginAtomIdx() in target_set and bond.GetEndAtomIdx() in target_set}:
+        return None
+    ports = []
+    for atom in fragment.GetAtoms():
+        if atom.GetAtomicNum() != 0:
+            continue
+        label = atom.GetAtomMapNum()
+        if not label or atom.GetDegree() != 1:
+            return None
+        ports.append((label, atom.GetIdx(), mapping[atom.GetNeighbors()[0].GetIdx()],
+                      atom.GetBonds()[0].GetBondType()))
+    return ports
+
+
+def two_point_fragments(core_mol, core, fragments, groups, target, labelled):
+    core_mapping = target_ports(core_mol, core, target)
+    if core_mapping is None:
+        return None, "ATTACHMENT_PORT_MISMATCH"
+    core_ports = {label: (dummy, atom, bond) for label, dummy, atom, bond in core_mapping}
+    if len(core_ports) != len(core_mapping):
+        return None, "ATTACHMENT_PORT_MISMATCH"
+    normalized, ports = {}, {}
+    core_atoms = set(core["target_atoms"])
+    next_label = max(core_ports, default=0) + 1
+    for key, fragment in fragments.items():
+        data = groups[key]
+        attachments = data["attachments"]
+        if len(attachments) == 1:
+            normalized[key] = data
+            continue
+        if len(attachments) != 2:
+            return None, "UNSUPPORTED_ATTACHMENT_ARITY"
+        fragment_ports = target_ports(fragment, data, target)
+        if not fragment_ports or any(label not in core_ports for label, *_ in fragment_ports):
+            return None, "ATTACHMENT_PORT_MISMATCH"
+        fragment_ports.sort(key=lambda port: (port[0], port[2]))
+        if fragment_ports[0][0] == fragment_ports[1][0]:
+            if labelled:
+                return None, "ATTACHMENT_PORT_MISMATCH"
+            # RDKit may give two bonds leaving the same core atom one shared label.
+            label, dummy_index, atom, bond = fragment_ports[1]
+            core_dummy, core_atom, _ = core_ports[label]
+            fragment = Chem.Mol(fragment)
+            fragment.GetAtomWithIdx(dummy_index).SetAtomMapNum(next_label)
+            core_edit = Chem.RWMol(core_mol)
+            new_dummy = Chem.Atom(0)
+            new_dummy.SetAtomMapNum(next_label)
+            extra = core_edit.AddAtom(new_dummy)
+            neighbor = core_edit.GetAtomWithIdx(core_dummy).GetNeighbors()[0].GetIdx()
+            # The collapsed RDKit placeholder may be single even when the
+            # two source bonds (and the matching fragment ports) are aromatic.
+            core_edit.GetBondBetweenAtoms(neighbor, core_dummy).SetBondType(fragment_ports[0][3])
+            core_edit.AddBond(neighbor, extra, bond)
+            core_mol = core_edit.GetMol()
+            core_ports[label] = (core_dummy, core_atom, fragment_ports[0][3])
+            core_ports[next_label] = (extra, core_atom, bond)
+            fragment_ports[1] = (next_label, dummy_index, atom, bond)
+            next_label += 1
+        ordered = []
+        for label, _, atom, bond in fragment_ports:
+            _, core_atom, core_bond = core_ports[label]
+            original = target.GetBondBetweenAtoms(core_atom, atom)
+            if (original is None or original.GetIdx() not in data["target_bonds"]
+                    or original.GetBondType() != bond or bond != core_bond):
+                return None, "ATTACHMENT_PORT_MISMATCH"
+            ordered.append({"label": f"R{label}", "bond": str(bond),
+                            "core_target_atom": core_atom, "fragment_target_atom": atom,
+                            "target_bond": original.GetIdx()})
+        boundary = {bond.GetIdx() for atom in data["target_atoms"]
+                    for bond in target.GetAtomWithIdx(atom).GetBonds()
+                    if bond.GetOtherAtomIdx(atom) in core_atoms}
+        if len(boundary) != 2 or {port["target_bond"] for port in ordered} != boundary:
+            return None, "ATTACHMENT_PORT_MISMATCH"
+        name = "+".join(port["label"] for port in ordered)
+        enriched = {**data, "smiles": Chem.MolToSmiles(fragment, allBondsExplicit=True),
+                    "attachments": ordered}
+        # RDKit exposes the same bridge under both of its R labels.
+        if name in normalized:
+            if normalized[name] != enriched:
+                return None, "ATTACHMENT_PORT_MISMATCH"
+            continue
+        if any(port["label"] in ports for port in ordered):
+            return None, "ATTACHMENT_PORT_MISMATCH"
+        normalized[name] = enriched
+        ports.update((port["label"], port) for port in ordered)
+    return (core_mol, normalized, ports), None
 
 
 def decompose(query, mols, ids, settings, checkpoint):
@@ -118,21 +243,39 @@ def decompose(query, mols, ids, settings, checkpoint):
     for i, row in zip(matched, rows, strict=True):
         checkpoint()
         fragments = {key: value for key, value in row.items() if key not in {"Mol", "Core"}}
-        core = part(row["Core"])
+        core_mol = row["Core"]
+        core = part(core_mol)
         groups = {key: part(fragment) for key, fragment in sorted(fragments.items())}
+        fragment_targets = {key: data["target_atoms"] for key, data in groups.items()}
         target = row["Mol"]
+        multipoint = any(len(group["attachments"]) != 1 for group in groups.values())
+        ports = None
+        if multipoint:
+            result, code = two_point_fragments(core_mol, core, fragments, groups, target, labelled)
+            if result is None:
+                excluded.add(i)
+                warnings.append(warn(code, compound_id=ids[i]))
+                continue
+            core_mol, groups, ports = result
+            core = part(core_mol)
+            core["smiles"] = Chem.MolToSmiles(core_mol, allBondsExplicit=True)
         mapping = attachment_mapping(query, target, labelled, set(core["target_atoms"]),
-                                     {key: data["target_atoms"] for key, data in groups.items()})
-        if any(sum(atom.GetAtomicNum() == 0 for atom in fragment.GetAtoms()) != 1
-               for fragment in fragments.values()):
-            code = "MULTIPOINT_SUBSTITUENT"
-        elif mapping is None:
+                                     fragment_targets, ports)
+        if mapping is None:
             code = "AMBIGUOUS_CORE_MAPPING"
         else:
             try:
-                reconstructed = Chem.RemoveHs(Chem.molzip(
-                    {"Core": row["Core"], **fragments},
-                ))
+                if multipoint:
+                    # A split aromatic fragment need not be a valid isolated molecule.
+                    combined = Chem.MolFromSmiles(core["smiles"], sanitize=False)
+                    for group in groups.values():
+                        fragment = Chem.MolFromSmiles(group["smiles"], sanitize=False)
+                        if fragment is None or combined is None:
+                            raise ValueError("Invalid split fragment")
+                        combined = Chem.CombineMols(combined, fragment)
+                    reconstructed = Chem.RemoveHs(Chem.molzip(combined))
+                else:
+                    reconstructed = Chem.RemoveHs(Chem.molzip({"Core": row["Core"], **fragments}))
                 graph = exact_graph(smiles=Chem.MolToCXSmiles(reconstructed))
             except (ValueError, RuntimeError):
                 graph = None
@@ -143,12 +286,83 @@ def decompose(query, mols, ids, settings, checkpoint):
                     "query_atom_map": list(mapping), "core": core,
                     "groups": groups,
                     "roundtrip_verified": True,
+                    "has_two_point_fragments": multipoint,
+                    "largest_r_heavy_atom_fraction": max(
+                        (sum(atom.GetAtomicNum() > 1 for atom in fragment.GetAtoms())
+                         for fragment in fragments.values()),
+                        default=0,
+                    ) / mols[i].GetNumHeavyAtoms() if mols[i].GetNumHeavyAtoms() else 0,
                 })
                 continue
             code = "ROUNDTRIP_MISMATCH"
         excluded.add(i)
         warnings.append(warn(code, compound_id=ids[i]))
     return output, warnings, [ids[i] for i in sorted(excluded)]
+
+
+def candidate_queries(molecules, chosen, settings, checkpoint):
+    if chosen is not None:
+        yield chosen, "expert", None
+    if len(molecules) == 1:
+        if chosen is None:
+            yield Chem.MolToSmarts(molecules[0], isomericSmiles=True), "mcs", "SINGLE_COMPOUND"
+        return
+    checkpoint()
+    smarts, issue = common_core(molecules, settings)
+    yield smarts, "mcs", issue
+
+    scaffold_groups = defaultdict(list)
+    for mol in molecules:
+        checkpoint()
+        scaffold = MurckoScaffold.GetScaffoldForMol(mol)
+        if scaffold.GetNumAtoms() >= settings.min_core_atoms:
+            scaffold_groups[Chem.MolToSmiles(scaffold, isomericSmiles=True)].append(mol)
+    names = sorted(scaffold_groups, key=lambda key: (-len(scaffold_groups[key]), key))
+    subseries = [name for name in names if 1 < len(scaffold_groups[name]) < len(molecules)]
+    if names:
+        yield Chem.MolToSmarts(Chem.MolFromSmiles(names[0])), "murcko", None
+    for name in subseries[:settings.max_subseries_mcs]:
+        checkpoint()
+        smarts, issue = common_core(scaffold_groups[name], settings)
+        yield smarts, "subseries_mcs", issue
+    for name in names[1:]:
+        checkpoint()
+        yield Chem.MolToSmarts(Chem.MolFromSmiles(name)), "murcko", None
+
+
+def candidate_result(smarts, origin, issue, ids, usable, molecules, query, settings, checkpoint):
+    rows, unmatched = [], ids
+    diagnostics = []
+    if issue:
+        diagnostics.append(warn(issue))
+    else:
+        checkpoint()
+        rows, diagnostics, failed = decompose(query, molecules, usable, settings, checkpoint)
+        unmatched = sorted(set(ids) - set(usable) | set(failed))
+    observed = defaultdict(set)
+    for row in rows:
+        for label, fragment in row["groups"].items():
+            observed[label].add(fragment["smiles"])
+    positions = [{"label": label, "kind": "R_GROUP", "observed_smiles": sorted(values),
+                  "variable": len(values) > 1} for label, values in sorted(observed.items())]
+    largest = max((row["largest_r_heavy_atom_fraction"] for row in rows), default=None)
+    threshold = settings.large_r_group_fraction
+    if len(positions) == 1 and largest is not None and threshold is not None and largest >= threshold:
+        diagnostics.append(warn("DEGENERATE_SCAFFOLD", fraction=largest, threshold=threshold))
+    return {
+        "core_id": sha256(f"{origin}:{smarts}".encode()).hexdigest(),
+        "smarts": smarts, "origin": origin,
+        "status": issue or ("REVIEW_REQUIRED" if unmatched else "VERIFIED_DECOMPOSITION"),
+        "verified_compound_ids": [row["compound_id"] for row in rows],
+        "unmatched": unmatched, "r_group_matrix": rows, "positions": positions,
+        "metrics": {
+            "core_heavy_atoms": (sum(atom.GetAtomicNum() > 1 for atom in query.GetAtoms())
+                                 if query is not None else None),
+            "largest_r_heavy_atom_fraction": largest,
+            "ambiguous_mappings": sum(w["code"] == "AMBIGUOUS_CORE_MAPPING" for w in diagnostics),
+        },
+        "warnings": diagnostics,
+    }
 
 
 class RDKitEngine:
@@ -205,31 +419,48 @@ class RDKitEngine:
         usable = [key for key in ids if key in mols]
         warnings = [warn("STRUCTURE_UNAVAILABLE", compound_id=key) for key in ids if key not in mols]
         molecules = [mols[key] for key in usable]
-        rows, unmatched, candidates = [], ids, []
         if not usable:
             return {"name": name, "compound_ids": ids, "selection": selection,
-                    "cores": [], "r_group_matrix": rows, "unmatched": unmatched, "warnings": warnings}
-        if chosen is not None:
-            smarts, issue = chosen, None
-        elif len(molecules) == 1:
-            smarts, issue = Chem.MolToSmarts(molecules[0], isomericSmiles=True), "SINGLE_COMPOUND"
-        else:
-            smarts, issue = common_core(molecules, settings)
-        with rdBase.BlockLogs():
-            query = Chem.MolFromSmarts(smarts) if smarts and issue is None else None
-        if issue is None and not validate_query(query):
-            issue = "INVALID_CORE"
-        if smarts:
-            candidates.append({"smarts": smarts, "origin": "expert" if chosen else "mcs",
-                               "status": issue or "CANDIDATE"})
-        if issue:
-            warnings.append(warn(issue))
-        else:
-            checkpoint()
-            rows, diagnostics, failed = decompose(query, molecules, usable, settings, checkpoint)
-            warnings.extend(diagnostics)
-            unmatched = sorted(set(ids) - set(usable) | set(failed))
-            candidates[0]["status"] = "REVIEW_REQUIRED" if unmatched else "VERIFIED_DECOMPOSITION"
+                    "cores": [], "selected_core_id": None, "comparison_order": [],
+                    "r_group_matrix": [], "unmatched": ids, "warnings": warnings}
+        candidates, topology, seen = [], {}, set()
+        for smarts, origin, issue in candidate_queries(molecules, chosen, settings, checkpoint):
+            with rdBase.BlockLogs():
+                query = Chem.MolFromSmarts(smarts) if smarts else None
+            if issue is None and not validate_query(query):
+                issue = "INVALID_CORE"
+            descriptor = (issue, smarts)
+            if descriptor in seen:
+                continue
+            seen.add(descriptor)
+            key = Chem.MolToSmiles(query) if issue is None else None
+            if key is not None and key in topology:
+                if origin not in topology[key]["origins"]:
+                    topology[key]["origins"].append(origin)
+                continue
+            result = candidate_result(smarts, origin, issue, ids, usable, molecules,
+                                      query, settings, checkpoint)
+            result["origins"] = [origin]
+            candidates.append(result)
+            if key is not None:
+                topology[key] = result
+            if len(candidates) == settings.max_core_candidates:
+                break
+        primary = candidates[0]
+        ranked = sorted(
+            (candidate for candidate in candidates if candidate["verified_compound_ids"]),
+            key=lambda candidate: (
+                -len(candidate["verified_compound_ids"]),
+                candidate["metrics"]["ambiguous_mappings"],
+                candidate["metrics"]["largest_r_heavy_atom_fraction"],
+                -sum(position["variable"] for position in candidate["positions"]),
+                candidate["core_id"],
+            ),
+        )
+        warnings.extend(primary["warnings"])
         return {"name": name, "compound_ids": ids, "selection": selection,
-                "cores": candidates, "r_group_matrix": rows, "unmatched": unmatched,
+                "cores": candidates, "selected_core_id": primary["core_id"],
+                "comparison_order": [candidate["core_id"] for candidate in ranked],
+                "candidate_limit_reached": len(candidates) == settings.max_core_candidates,
+                "r_group_matrix": primary["r_group_matrix"], "unmatched": primary["unmatched"],
                 "warnings": warnings}

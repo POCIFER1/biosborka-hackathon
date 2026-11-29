@@ -23,6 +23,9 @@ class AnalysisSettings(Settings):
     min_core_atoms: int = Field(default=3, ge=1)
     mcs_timeout_seconds: int = Field(default=10, ge=1, le=30)
     decomposition_timeout_seconds: int = Field(default=10, ge=1, le=30)
+    max_core_candidates: int = Field(default=5, ge=1, le=10)
+    max_subseries_mcs: int = Field(default=2, ge=0, le=5)
+    large_r_group_fraction: float | None = Field(default=None, gt=0, le=1)
     series: list[ExpertSeries] = Field(default_factory=list, max_length=200)
 
 

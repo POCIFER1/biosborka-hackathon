@@ -123,11 +123,19 @@ def format_combinations(combinations: list[dict]) -> str:
                       for row in combinations)
 
 
+def require_formula_depiction(model: MarkushModel) -> None:
+    if model.group_ports is not None:
+        raise Problem("DRAFT_MULTIPOINT_DEPICTION_UNSUPPORTED",
+                      "Two-point formulas require a verified structural depiction for DOCX.",
+                      409, stage=STAGE)
+
+
 def build_draft(
     model: MarkushModel, approved_ids: tuple[str, ...], approval_id: str,
     manifest: dict, approved_coverage: list[dict], sources: dict, synthesis_records: dict,
     settings: DraftRequest, contexts: dict[str, ContextBundle], checkpoint: Callable[[], None],
 ) -> dict:
+    require_formula_depiction(model)
     captions = CAPTIONS[settings.language]
     ordered = (list(map(str, settings.compound_order)) if settings.compound_order
                else sorted(approved_ids))
@@ -154,7 +162,7 @@ def build_draft(
     rule_refs = [str(key) for rule in [*model.classes, *model.exclusions]
                  for key in rule.approval.evidence_ids]
     formula_key = fact("formula", "approved_markush", sorted(set(structure_refs + rule_refs)),
-                       approval_id=approval_id, model=model.model_dump(mode="json"))
+                       approval_id=approval_id, model=model.model_dump(mode="json", exclude_none=True))
     definition = formula_definition(model, captions)
     formula_text = definition_text(definition, captions)
     claims = [{"id": "claim-1", "number": 1, "kind": "MARKUSH", "dependency_ids": [],

@@ -2,9 +2,11 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from rdkit import Chem
+from rdkit.Chem import rdRGroupDecomposition
 
 from backend.app.chemical_analysis import build_manifest
 from backend.app.chemical_types import AnalysisSettings, ExpertSeries, Structure
+from backend.app.match_structures import exact_graph
 from backend.app.rdkit_analysis import RDKitEngine
 from backend.app.sar import assay_context, sar_for_series
 
@@ -45,23 +47,137 @@ def test_automatic_core_flags_symmetrical_attachment_for_review():
     assert all(row["compound_id"] == str(IDS[0]) for row in series["r_group_matrix"])
 
 
+def test_distinct_cores_reconstruct_the_same_structures_with_different_positions():
+    molecules = ["Cc1ncc(CC)oc1=O", "Cc1ncc(CCC)oc1=O"]
+    report = analyze(molecules)["series"][0]
+    baseline, scaffold = report["cores"]
+    assert [baseline["origin"], scaffold["origin"]] == ["mcs", "murcko"]
+    assert report["selected_core_id"] == baseline["core_id"]
+    assert report["r_group_matrix"] == baseline["r_group_matrix"]
+    assert baseline["metrics"]["core_heavy_atoms"] > scaffold["metrics"]["core_heavy_atoms"]
+    assert len(baseline["positions"]) == 1 and len(scaffold["positions"]) == 2
+    assert all(candidate["verified_compound_ids"] == list(map(str, IDS[:2]))
+               for candidate in report["cores"])
+    graphs = dict(zip(map(str, IDS), molecules))
+    for candidate in report["cores"]:
+        for row in candidate["r_group_matrix"]:
+            core = Chem.MolFromSmiles(row["core"]["smiles"])
+            for group in row["groups"].values():
+                core = Chem.CombineMols(core, Chem.MolFromSmiles(group["smiles"]))
+            reconstructed = Chem.RemoveHs(Chem.molzip(core))
+            assert exact_graph(smiles=Chem.MolToCXSmiles(reconstructed)) == exact_graph(
+                smiles=graphs[row["compound_id"]],
+            )
+
+
+def test_subseries_candidate_keeps_coverage_limits_and_does_not_replace_baseline():
+    molecules = ["Fc1ncc(CC)oc1=O", "Clc1ncc(CCC)oc1=O", "Fc1nccc(CC)c1"]
+    report = analyze(molecules)["series"][0]
+    baseline = report["cores"][0]
+    subseries, = [item for item in report["cores"] if item["origin"] == "subseries_mcs"]
+    assert baseline["verified_compound_ids"] == list(map(str, IDS[:3]))
+    assert subseries["verified_compound_ids"] == list(map(str, IDS[:2]))
+    assert subseries["unmatched"] == [str(IDS[2])]
+    assert subseries["core_id"] in report["comparison_order"]
+    assert report["selected_core_id"] == baseline["core_id"]
+    limited = analyze(molecules, max_core_candidates=1)["series"][0]
+    assert limited["cores"] == [baseline] and limited["candidate_limit_reached"]
+
+
+def test_large_single_r_fraction_is_configured_and_explained():
+    report = analyze(["CO", "CCCCO"], "O[*:1]", large_r_group_fraction=0.7)["series"][0]
+    baseline = report["cores"][0]
+    assert baseline["metrics"]["largest_r_heavy_atom_fraction"] == 0.8
+    assert {"code": "DEGENERATE_SCAFFOLD", "fraction": 0.8, "threshold": 0.7} in baseline["warnings"]
+
+
 def test_timeout_does_not_publish_partial_core_as_a_decomposition(monkeypatch):
     monkeypatch.setattr(
         "backend.app.rdkit_analysis.rdFMCS.FindMCS",
         lambda *a, **kw: SimpleNamespace(canceled=True, smartsString="[#6]", numAtoms=1),
     )
     series = analyze(MOLECULES[:2])["series"][0]
-    assert series["cores"] == [{"smarts": "[#6]", "origin": "mcs", "status": "MCS_TIMEOUT"}]
+    baseline = series["cores"][0]
+    assert baseline["smarts"] == "[#6]" and baseline["origin"] == "mcs"
+    assert baseline["status"] == "MCS_TIMEOUT" and not baseline["verified_compound_ids"]
+    assert baseline["core_id"] == series["selected_core_id"]
+    assert baseline["core_id"] not in series["comparison_order"]
     assert series["r_group_matrix"] == []
     assert series["unmatched"] == list(map(str, IDS[:2]))
 
 
-def test_multipoint_substituent_is_returned_for_review():
+def test_symmetric_bridge_without_unique_core_is_returned_for_review():
     series = analyze(["C1CCC1"], "CC")["series"][0]
     assert series["r_group_matrix"] == []
     assert series["warnings"] == [
-        {"code": "MULTIPOINT_SUBSTITUENT", "compound_id": str(IDS[0])},
+        {"code": "AMBIGUOUS_CORE_MAPPING", "compound_id": str(IDS[0])},
     ]
+
+
+def test_two_point_fragments_are_stored_once_with_ordered_target_bonds():
+    smiles = ["F[C@H]1[C@H](Cl)CCO1", "FC1C(Cl)COC1"]
+    series = analyze(smiles, "[*:1]C(F)C(Cl)[*:2]")["series"][0]
+    assert not series["unmatched"]
+    assert len(series["r_group_matrix"]) == len(smiles)
+    for row, source in zip(series["r_group_matrix"], smiles, strict=True):
+        assert row["roundtrip_verified"] and row["has_two_point_fragments"]
+        assert list(row["groups"]) == ["R1+R2"]
+        bridge = row["groups"]["R1+R2"]
+        assert [port["label"] for port in bridge["attachments"]] == ["R1", "R2"]
+        target = Chem.MolFromMolBlock(row["target_mol_block"], removeHs=False)
+        for port, query_index in zip(bridge["attachments"], (0, 5), strict=True):
+            assert port["fragment_target_atom"] == row["query_atom_map"][query_index]
+            bond = target.GetBondWithIdx(port["target_bond"])
+            assert {bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()} == {
+                port["fragment_target_atom"], port["core_target_atom"],
+            }
+        core = Chem.MolFromSmiles(row["core"]["smiles"])
+        fragment = Chem.MolFromSmiles(bridge["smiles"])
+        corrected = Chem.RemoveHs(Chem.molzip(Chem.CombineMols(core, fragment)))
+        assert exact_graph(smiles=Chem.MolToCXSmiles(corrected)) == exact_graph(smiles=source)
+
+
+def test_swapped_bridge_ports_are_not_published(monkeypatch):
+    original = rdRGroupDecomposition.RGroupDecompose
+
+    def swapped(*args, **kwargs):
+        rows, unmatched = original(*args, **kwargs)
+        for row in rows:
+            for key in ("R1", "R2"):
+                row[key] = Chem.Mol(row[key])
+                for atom in row[key].GetAtoms():
+                    if atom.GetAtomicNum() == 0:
+                        atom.SetAtomMapNum(3 - atom.GetAtomMapNum())
+        return rows, unmatched
+
+    monkeypatch.setattr(rdRGroupDecomposition, "RGroupDecompose", swapped)
+    series = analyze(["FC1C(Cl)CCO1"], "[*:1]C(F)C(Cl)[*:2]")["series"][0]
+    assert not series["r_group_matrix"]
+    assert series["unmatched"] == [str(IDS[0])]
+    assert series["warnings"] == [
+        {"code": "ATTACHMENT_PORT_MISMATCH", "compound_id": str(IDS[0])},
+    ]
+
+
+def test_two_bonds_to_one_core_atom_reconstruct_from_serialized_fragments():
+    fixtures = [
+        ("C1CC2(C1)OCC2", "C1CC[C;D4]1", "SINGLE"),
+        ("c1ccccc1Cn1cccc1", "c1ccccc1C[#7]", "AROMATIC"),
+    ]
+    for source, query, bond in fixtures:
+        series = analyze([source], query)["series"][0]
+        assert not series["unmatched"]
+        row, = series["r_group_matrix"]
+        fragment, = row["groups"].values()
+        ports = fragment["attachments"]
+        assert [port["label"] for port in ports] == ["R1", "R2"]
+        assert {port["bond"] for port in ports} == {bond}
+        assert len({port["core_target_atom"] for port in ports}) == 1
+        assert len({port["target_bond"] for port in ports}) == 2
+        core = Chem.MolFromSmiles(row["core"]["smiles"], sanitize=False)
+        side = Chem.MolFromSmiles(fragment["smiles"], sanitize=False)
+        graph = Chem.RemoveHs(Chem.molzip(Chem.CombineMols(core, side)))
+        assert exact_graph(smiles=Chem.MolToCXSmiles(graph)) == exact_graph(smiles=source)
 
 
 def test_chiral_core_decomposes_only_the_matching_stereoisomer():

@@ -1,6 +1,8 @@
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
+from rdkit import Chem
 
 from backend.app.chemical_types import AnalysisSettings, ExpertSeries, Structure
 from backend.app.markush_engine import RDKitMarkushEngine
@@ -37,6 +39,56 @@ def inputs(smiles=MOLECULES, core=CORE, *, observations=None, links=None):
 def generate(data, **settings):
     engine = RDKitMarkushEngine()
     return engine.generate(*data, MarkushSettings(series_name="test", **settings), lambda: None)
+
+
+def test_markush_uses_the_selected_core_when_other_viable_candidates_are_present():
+    series, manifest = inputs()
+    expected = generate((series, manifest))
+    series["cores"].append({"core_id": "alternative", "smarts": "CC",
+                            "status": "VERIFIED_DECOMPOSITION"})
+    assert generate((series, manifest)) == expected
+
+
+def test_two_point_markush_a_matches_only_observed_port_orientations():
+    observed = ["FC1C(Cl)CCO1", "FC1C(Cl)COC1"]
+    series, manifest = inputs(observed, "[*:1]C(F)C(Cl)[*:2]")
+    assert not series["unmatched"]
+    result = generate((series, manifest))
+    assert result["status"] == "CANDIDATES_READY"
+    variant, = result["variants"]
+    assert variant["level"] == "A" and variant["space"]["exact_distinct_structures"] == 2
+    assert variant["support"]["verified_unobserved_structures"] == 0
+    model = MarkushModel.model_validate(variant["model"])
+    assert model.group_ports == {"R1+R2": ["R1", "R2"]}
+    engine = RDKitMarkushEngine()
+    assert all(engine.match(model, smiles).status == "MATCH" for smiles in observed)
+    assert engine.match(model, observed[0], limit=1).status == "UNKNOWN"
+
+    bridge = series["r_group_matrix"][0]["groups"]["R1+R2"]["smiles"]
+    fragment = Chem.MolFromSmiles(bridge)
+    for atom in fragment.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            atom.SetAtomMapNum(3 - atom.GetAtomMapNum())
+    core = Chem.MolFromSmiles(model.mapped_core_smiles)
+    swapped = Chem.RemoveHs(Chem.molzip(Chem.CombineMols(core, fragment)))
+    assert engine.match(model, Chem.MolToCXSmiles(swapped)).status == "NO_MATCH"
+    with pytest.raises(ValidationError):
+        MarkushModel.model_validate({**variant["model"], "group_ports": {"R1+R2": ["R2", "R1"]}})
+    with pytest.raises(ValidationError):
+        MarkushModel.model_validate({**variant["model"], "level": "B"})
+
+
+def test_aromatic_two_point_markush_roundtrips_from_published_model():
+    observed = ["c1ccccc1Cn1cccc1", "c1ccccc1Cn1ccc(C)c1"]
+    data = inputs(observed, "c1ccccc1C[#7]")
+    variant, = generate(data)["variants"]
+    model = MarkushModel.model_validate_json(MarkushModel.model_validate(variant["model"]).model_dump_json())
+    assert {site.bond for site in model.sites.values()} == {"AROMATIC"}
+    assert variant["space"]["exact_distinct_structures"] == len(observed)
+    engine = RDKitMarkushEngine()
+    assert all(engine.match(model, target).status == "MATCH" for target in observed)
+    incomplete = (data[0], {**data[1], "compounds": data[1]["compounds"][:1]})
+    assert not generate(incomplete)["variants"]
 
 
 def test_generates_observed_recombined_and_approved_class_levels():
@@ -156,7 +208,7 @@ def test_missing_or_unsupported_inputs_require_review():
     result = generate(inputs(["C1CCC1"], "CC"))
     assert result["variants"] == []
     assert result["status"] == "REVIEW_REQUIRED"
-    assert {i["code"] for i in result["issues"]} == {"MULTIPOINT_SUBSTITUENT", "NO_SUPPORTED_CORE"}
+    assert {i["code"] for i in result["issues"]} == {"AMBIGUOUS_CORE_MAPPING", "NO_SUPPORTED_CORE"}
 
 
 @pytest.mark.parametrize("weak_when, threshold", [("at_or_above", "9"), ("at_or_below", "11")])

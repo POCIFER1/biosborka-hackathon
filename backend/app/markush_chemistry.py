@@ -15,10 +15,11 @@ CORE_ATOM = "_markushCoreAtom"
 ATTACHMENT = "_markushAttachment"
 
 
-def molecule(smiles: str):
+def molecule(smiles: str, *, split: bool = False):
     params = Chem.SmilesParserParams()
     params.removeHs = False
     params.parseName = False
+    params.sanitize = not split
     with rdBase.BlockLogs():
         mol = Chem.MolFromSmiles(smiles, params)
     if (mol is None or not mol.GetNumAtoms() or len(Chem.GetMolFrags(mol)) != 1
@@ -29,7 +30,7 @@ def molecule(smiles: str):
     return mol
 
 
-def attachments(mol) -> dict[str, AttachmentSite] | None:
+def attachments(mol, *, split: bool = False) -> dict[str, AttachmentSite] | None:
     sites = {}
     for atom in mol.GetAtoms():
         label = atom.GetAtomMapNum()
@@ -42,7 +43,7 @@ def attachments(mol) -> dict[str, AttachmentSite] | None:
                 or atom.GetNeighbors()[0].GetAtomicNum() == 0):
             return None
         bond = str(atom.GetBonds()[0].GetBondType())
-        if bond not in BONDS or f"R{label}" in sites:
+        if (bond not in BONDS and not (split and bond == "AROMATIC")) or f"R{label}" in sites:
             return None
         sites[f"R{label}"] = AttachmentSite(
             core_atom_index=atom.GetNeighbors()[0].GetIdx(), dummy_atom_index=atom.GetIdx(),
@@ -52,11 +53,16 @@ def attachments(mol) -> dict[str, AttachmentSite] | None:
 
 
 def canonical_fragment(smiles: str, label: str, site: AttachmentSite) -> str | None:
-    mol = molecule(smiles)
-    sites = attachments(mol) if mol is not None else None
-    if not sites or sites.keys() != {label} or sites[label].bond != site.bond:
+    return canonical_group(smiles, {label: site})
+
+
+def canonical_group(smiles: str, expected: dict[str, AttachmentSite], *, split: bool = False):
+    mol = molecule(smiles, split=split)
+    sites = attachments(mol, split=split) if mol is not None else None
+    if (not sites or sites.keys() != expected.keys()
+            or any(sites[label].bond != site.bond for label, site in expected.items())):
         return None
-    return Chem.MolToSmiles(mol, isomericSmiles=True)
+    return Chem.MolToSmiles(mol, isomericSmiles=True, allBondsExplicit=split)
 
 
 def assignment_key(groups: Assignment) -> tuple[tuple[str, str], ...]:
@@ -65,7 +71,7 @@ def assignment_key(groups: Assignment) -> tuple[tuple[str, str], ...]:
 
 def allowed(groups: Assignment, model: MarkushModel) -> bool:
     return (
-        groups.keys() == model.sites.keys()
+        groups.keys() == model.group_definitions.keys()
         and all(fragment in model.group_definitions[label] for label, fragment in groups.items())
         and not any(rule.groups.items() <= groups.items() for rule in model.exclusions)
     )
@@ -80,8 +86,12 @@ def stereo_counts(mol) -> tuple[int, int]:
 
 
 class Assembler:
-    def __init__(self, core, smarts: str):
+    def __init__(self, core, smarts: str, group_ports: dict[str, list[str]] | None = None):
         self.core = core
+        self.split = group_ports is not None
+        self.core_sites = attachments(core, split=self.split) or {}
+        self.group_ports = (group_ports if group_ports is not None
+                            else {label: [label] for label in self.core_sites})
         with rdBase.BlockLogs():
             self.query = Chem.MolFromSmarts(smarts)
         self.query_labels = [
@@ -90,18 +100,23 @@ class Assembler:
         ] if self.query is not None else []
 
     def assemble(self, groups: Assignment) -> tuple[str | None, str | None]:
+        if groups.keys() != self.group_ports.keys():
+            return None, "INVALID_ASSEMBLY"
         pieces = Chem.Mol(self.core)
         for atom in pieces.GetAtoms():
             if atom.GetAtomicNum():
                 atom.SetBoolProp(CORE_ATOM, True)
         for label, smiles in groups.items():
-            fragment = molecule(smiles)
-            sites = attachments(fragment) if fragment is not None else None
-            if not sites or sites.keys() != {label}:
+            fragment = molecule(smiles, split=self.split)
+            sites = attachments(fragment, split=self.split) if fragment is not None else None
+            if (not sites or sites.keys() != set(self.group_ports[label])
+                    or any(site.bond != self.core_sites[port].bond for port, site in sites.items())):
                 return None, "INVALID_ASSEMBLY"
-            fragment.GetAtomWithIdx(sites[label].core_atom_index).SetIntProp(
-                ATTACHMENT, int(label[1:]),
-            )
+            anchor_labels = defaultdict(list)
+            for port, site in sites.items():
+                anchor_labels[site.core_atom_index].append(port[1:])
+            for atom_index, labels in anchor_labels.items():
+                fragment.GetAtomWithIdx(atom_index).SetProp(ATTACHMENT, ",".join(labels))
             pieces = Chem.CombineMols(pieces, fragment)
 
         try:
@@ -133,8 +148,9 @@ class Assembler:
         mol = Chem.AddHs(mol)
         fixed = {atom.GetIdx() for atom in mol.GetAtoms() if atom.HasProp(CORE_ATOM)}
         attached = {
-            atom.GetIntProp(ATTACHMENT): atom.GetIdx()
+            int(label): atom.GetIdx()
             for atom in mol.GetAtoms() if atom.HasProp(ATTACHMENT)
+            for label in atom.GetProp(ATTACHMENT).split(",")
         }
         matches = mol.GetSubstructMatches(
             self.query, uniquify=False, useChirality=True, maxMatches=MAPPING_LIMIT,

@@ -4,13 +4,13 @@ from collections.abc import Callable
 from rdkit import Chem, rdBase
 
 from backend.app.markush_chemistry import (
-    Assembler, EvaluatedScope, assignment_key, attachments, canonical_fragment, evaluate_scope,
-    molecule,
+    Assembler, EvaluatedScope, assignment_key, attachments, canonical_fragment, canonical_group,
+    evaluate_scope, molecule,
 )
 from backend.app.markush_support import build_support
 from backend.app.markush_types import (
     MAX_ENUMERATION, Assignment, AttachmentSite, CoverageDecision, Exclusion, GroupClass,
-    MarkushModel, MarkushSettings,
+    MarkushModel, MarkushSettings, valid_group_ports,
 )
 from backend.app.match_structures import exact_graph
 
@@ -66,16 +66,17 @@ def verified_combinations(
         if not row["roundtrip_verified"]:
             issues.append({"code": "UNVERIFIED_DECOMPOSITION", "compound_id": compound_id})
             continue
-        row_core = molecule(row["core"]["smiles"])
-        if row_core is None or Chem.MolToSmiles(row_core) != core_smiles:
+        row_core = molecule(row["core"]["smiles"], split=assembler.split)
+        if row_core is None or Chem.MolToSmiles(row_core, allBondsExplicit=assembler.split) != core_smiles:
             issues.append({"code": "INCOMPATIBLE_FIXED_CORE", "compound_id": compound_id})
             continue
-        if row["groups"].keys() != sites.keys():
+        if row["groups"].keys() != assembler.group_ports.keys():
             issues.append({"code": "INCOMPATIBLE_ATTACHMENT_SITES", "compound_id": compound_id})
             continue
         groups = {
-            label: canonical_fragment(row["groups"][label]["smiles"], label, site)
-            for label, site in sites.items()
+            label: canonical_group(row["groups"][label]["smiles"],
+                                   {port: sites[port] for port in ports}, split=assembler.split)
+            for label, ports in assembler.group_ports.items()
         }
         if None in groups.values():
             issues.append({"code": "UNSUPPORTED_SUBSTITUENT", "compound_id": compound_id})
@@ -121,7 +122,8 @@ def summarize_variant(
     if not scope.complete:
         risks.append({"code": "SPACE_NOT_EXHAUSTIVELY_EVALUATED"})
     return {
-        "level": model.level, "status": "PENDING_REVIEW", "model": model.model_dump(mode="json"),
+        "level": model.level, "status": "PENDING_REVIEW",
+        "model": model.model_dump(mode="json", exclude_none=True),
         "rationale": reasons[model.level], "coverage": coverage, "issues": risks,
         "full_target_coverage": not structure_issues,
         "comparison": {
@@ -149,20 +151,24 @@ class RDKitMarkushEngine:
     def match(
         self, model: MarkushModel, compound_graph: str, *, limit: int = MAX_ENUMERATION,
     ) -> CoverageDecision:
-        core = molecule(model.mapped_core_smiles)
+        split = model.group_ports is not None
+        budget = max(1, min(limit, MAX_ENUMERATION))
+        if split and (model.level != "A" or not valid_group_ports(model.group_ports, model.sites)
+                      or len(model.observed_combinations) > budget):
+            return CoverageDecision("UNKNOWN", [])
+        core = molecule(model.mapped_core_smiles, split=split)
         target = molecule(compound_graph)
-        if core is None or attachments(core) != model.sites or target is None:
+        if core is None or attachments(core, split=split) != model.sites or target is None:
             return CoverageDecision("UNKNOWN", [])
         if any(atom.GetAtomicNum() == 0 for atom in target.GetAtoms()):
             return CoverageDecision("UNKNOWN", [])
-        assembler = Assembler(core, model.source_core_smarts)
+        assembler = Assembler(core, model.source_core_smarts, model.group_ports)
         observed = defaultdict(list)
         for groups in model.observed_combinations:
             graph, _ = assembler.assemble(groups)
             if graph is None:
                 return CoverageDecision("UNKNOWN", [])
             observed[graph].append(groups)
-        budget = max(1, min(limit, MAX_ENUMERATION))
         scope = evaluate_scope(model, assembler, observed, budget, lambda: None)
         return scope.match(exact_graph(smiles=compound_graph))
 
@@ -174,22 +180,34 @@ class RDKitMarkushEngine:
                   "issues": issues, "variants": variants, "status": "REVIEW_REQUIRED"}
         cores = [core for core in series["cores"]
                  if core["status"] in {"VERIFIED_DECOMPOSITION", "REVIEW_REQUIRED"}]
+        if "selected_core_id" in series:
+            cores = [core for core in cores if core["core_id"] == series["selected_core_id"]]
         rows = [row for row in series["r_group_matrix"] if row["roundtrip_verified"]]
         if len(cores) != 1 or not rows:
             issues.append({"code": "NO_SUPPORTED_CORE"})
             return result
+        split = any(row.get("has_two_point_fragments") for row in rows)
+        if split and (settings.classes or settings.exclusions):
+            issues.append({"code": "MULTIPOINT_RULES_UNSUPPORTED"})
+            return result
 
-        core = molecule(rows[0]["core"]["smiles"])
+        core = molecule(rows[0]["core"]["smiles"], split=split)
         if core is None:
             issues.append({"code": "INVALID_FIXED_CORE"})
             return result
-        core_smiles = Chem.MolToSmiles(core)
-        core = molecule(core_smiles)
-        sites = attachments(core)
+        core_smiles = Chem.MolToSmiles(core, allBondsExplicit=split)
+        core = molecule(core_smiles, split=split)
+        sites = attachments(core, split=split) if core is not None else None
         if sites is None:
             issues.append({"code": "UNSUPPORTED_ATTACHMENT_SITES"})
             return result
-        assembler = Assembler(core, cores[0]["smarts"])
+        group_ports = None
+        if split:
+            group_ports = {key: key.split("+") for key in rows[0]["groups"]}
+            if not valid_group_ports(group_ports, sites):
+                issues.append({"code": "INCOMPATIBLE_ATTACHMENT_SITES"})
+                return result
+        assembler = Assembler(core, cores[0]["smarts"], group_ports)
         targets = dict.fromkeys(series["compound_ids"])
         for row in manifest["compounds"]:
             key = row["compound_id"]
@@ -208,7 +226,14 @@ class RDKitMarkushEngine:
             return result
 
         assignments = [groups for group in observed.values() for groups in group]
-        definitions = {label: sorted({groups[label] for groups in assignments}) for label in sites}
+        if split and (rejected or set(observed) != set(targets.values())):
+            issues.append({"code": "MULTIPOINT_OBSERVED_SCOPE_INCOMPLETE"})
+            return result
+        if split and len(assignments) > settings.enumeration_limit:
+            issues.append({"code": "MULTIPOINT_OBSERVED_SCOPE_LIMIT"})
+            return result
+        definitions = {label: sorted({groups[label] for groups in assignments})
+                       for label in assembler.group_ports}
         support = build_support(series, manifest, settings)
         exclusions, classes, rule_issues = checked_rules(
             settings, sites, definitions, set(support["evidence_ids"]),
@@ -221,12 +246,17 @@ class RDKitMarkushEngine:
             level="A", source_core_smarts=cores[0]["smarts"], mapped_core_smiles=core_smiles,
             sites=sites, group_definitions=definitions, observed_combinations=assignments,
             exclusions=exclusions, classes=[], rule_version=settings.rule_version,
+            group_ports=group_ports,
         )
         scope = evaluate_scope(base, assembler, observed, settings.enumeration_limit, checkpoint)
         if not scope.graphs:
             issues.append({"code": "EXCLUSIONS_REMOVE_ALL_OBSERVED_COMBINATIONS"})
             return result
         variants.append(summarize_variant(base, scope, targets, support, None))
+        if split:
+            issues.append({"code": "MULTIPOINT_EXPANSION_UNSUPPORTED"})
+            result["status"] = "CANDIDATES_READY"
+            return result
 
         recombined = base.model_copy(update={"level": "B"})
         broad = evaluate_scope(recombined, assembler, observed, settings.enumeration_limit, checkpoint)

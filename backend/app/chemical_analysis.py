@@ -19,7 +19,7 @@ from backend.app.sar import assay_context, sar_for_series
 from backend.app.worker import Worker
 
 STAGE = "chemical_analysis"
-IMPLEMENTATION = "chemistry-v1"
+IMPLEMENTATION = "chemistry-v3"
 CONFIRMED = {"CONFIRMED_ALGORITHMIC", "CONFIRMED_EXPERT"}
 logger = logging.getLogger(__name__)
 

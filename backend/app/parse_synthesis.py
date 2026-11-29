@@ -57,6 +57,9 @@ def annotated_stages(
             "annotation": {"source_sha256": source_sha256, "reviewer_id": annotation.reviewer_id,
                            "rationale": annotation.rationale},
         }
+        if stage.inputs or stage.outputs:
+            raw["materials"] = {"inputs": stage.inputs, "outputs": stage.outputs,
+                                "starting_materials": annotation.starting_materials}
         fields = {
             "procedure_text": procedure_text,
             "analytical_text": "\n\n".join(item["text"] for item in characterization) or None,

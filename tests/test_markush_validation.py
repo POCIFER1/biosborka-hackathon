@@ -36,6 +36,16 @@ def test_validation_recomputes_scope_compares_variants_and_reports_support_gaps(
     }
 
 
+def test_validation_recomputes_paired_ports_and_blocks_changed_model():
+    data = inputs(["FC1C(Cl)CCO1", "FC1C(Cl)COC1"], "[*:1]C(F)C(Cl)[*:2]")
+    variant, = published(data)
+    assert validate(data, [variant])["variants"][0]["passed"]
+    variant.payload["model"]["group_ports"]["R1+R2"].reverse()
+    report, = validate(data, [variant])["variants"]
+    assert not report["passed"]
+    assert any(issue.get("field") == "model" for issue in report["issues"])
+
+
 def test_validation_blocks_tampered_formula_and_experimental_support():
     data = inputs()
     a, b = published(data)

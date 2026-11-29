@@ -688,20 +688,45 @@ def test_context_review_search_approval_history_and_conflicts(setup):
 
 
 def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
-                             review_unmatched=False, knowledge_enabled=False, routes=False):
+                             review_unmatched=False, knowledge_enabled=False, routes=False,
+                             branch_input=None, bridge_series=False):
     from rdkit import Chem
 
     client, sessions, storage = setup
     pid = knowledge_project(client, True) if knowledge_enabled else project(client)
+    structures = ["FC1C(Cl)CCO1", "FC1C(Cl)COC1"] if bridge_series else ["Fc1ncc(C)cc1", "Clc1ncc(O)cc1"]
+    core = "[*:1]C(F)C(Cl)[*:2]" if bridge_series else "[*:1]c1ncc([*:2])cc1"
     sdf = "".join(
         Chem.MolToMolBlock(Chem.MolFromSmiles(smiles)) + f">  <CODE>\n{code}\n\n$$$$\n"
-        for smiles, code in [("Fc1ncc(C)cc1", "A"), ("Clc1ncc(O)cc1", "B")]
+        for smiles, code in zip(structures, ("A", "B"), strict=True)
     ).encode()
     assert upload(client, pid, "series.sdf", sdf).status_code == 201
     parse_files = {
         "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
     }
     match_files = {}
+    if branch_input is not None:
+        document = Document()
+        for text in ("Shared material isolated once.", "Synthetic procedure for branch A.",
+                     "Synthetic procedure for branch B."):
+            document.add_paragraph(text)
+        stream = io.BytesIO()
+        document.save(stream)
+        data = stream.getvalue()
+        assert upload(client, pid, "linked-route.docx", data).status_code == 201
+        parse_files["linked-route.docx"] = {"synthesis_annotation": {
+            "source_sha256": sha256(data).hexdigest(), "compound_namespace": "chem",
+            "reviewer_id": "chemist", "rationale": "Review of marked material identifiers",
+            "starting_materials": ["starting-lot"],
+            "stages": [
+                {"stage_id": "shared", "label": "Shared preparation", "compound_id": "A",
+                 "procedure": [{"paragraph": 1}], "inputs": ["starting-lot"], "outputs": ["lot-M"]},
+                {"stage_id": "branch-a", "label": "Branch A", "compound_id": "A",
+                 "procedure": [{"paragraph": 2}], "inputs": ["lot-M"], "outputs": ["lot-A"]},
+                {"stage_id": "branch-b", "label": "Branch B", "compound_id": "B",
+                 "procedure": [{"paragraph": 3}], "inputs": [branch_input], "outputs": ["lot-B"]},
+            ],
+        }}
     if routes:
         from rdkit.Chem import Draw
 
@@ -763,7 +788,7 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
     assert len(compounds) == 2
     analysis = client.post(f"/projects/{pid}/match-runs/{match}/analyze", json={"series": [{
         "name": "test series", "compound_ids": compounds, "reviewer_id": "expert-test",
-        "rationale": "Synthetic data", "core_smarts": "[*:1]c1ncc([*:2])cc1",
+        "rationale": "Synthetic data", "core_smarts": core,
     }]})
     assert analysis.status_code == 202, analysis.text
     aid = analysis.json()["id"]
@@ -1180,6 +1205,131 @@ def test_patent_export_after_review_keeps_version_and_provenance(setup, monkeypa
     invalidated = client.get(f"{exports}/{pending}").json()
     assert invalidated["report"]["status"] == "BLOCKED"
     assert invalidated["error"]["code"] == "MARKUSH_APPROVAL_INACTIVE"
+
+
+@pytest.mark.parametrize("setup", [65536], indirect=True)
+@pytest.mark.parametrize("branch_input", ["lot-M", "unknown-lot"])
+def test_export_shared_intermediate_links_to_one_preparation(setup, monkeypatch, branch_input):
+    from dataclasses import replace
+
+    from docx.oxml.ns import qn
+
+    from backend.app import patent_docx
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
+
+    client, sessions, storage = setup
+    pid, analysis, _, _ = prepare_markush_analysis(setup, branch_input=branch_input)
+    project_url = f"/projects/{pid}"
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"{project_url}/analyses/{analysis}/markush",
+                      json={"series_name": "test series"})
+    assert run.status_code == 202, run.text
+    run_id = run.json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variant = client.get(f"{project_url}/markush-variants",
+                         params={"run_id": run_id}).json()["variants"][0]["id"]
+    validation = client.post(f"{project_url}/markush-runs/{run_id}/validation")
+    assert validation.status_code == 202, validation.text
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    approval = client.post(f"{project_url}/markush-variants/{variant}/decision", json={
+        "decision": "APPROVE", "expected_version": 0, "validation_id": validation.json()["id"],
+        "reviewer_id": "chemist", "rationale": "Checked synthetic fixture.",
+    })
+    assert approval.status_code == 201, approval.text
+    draft = client.post(f"{project_url}/drafts", json={"approval_id": approval.json()["id"]})
+    assert draft.status_code == 202, draft.text
+    assert DraftWorker(sessions, storage).run_once()
+    exports = f"{project_url}/drafts/{draft.json()['id']}/exports"
+    worker = ExportWorker(sessions, storage)
+    acceptance = {"reviewer_id": "chemist", "rationale": "Checked the routes and references."}
+
+    def queue_export(**config):
+        response = client.post(exports, json={"expected_version": 1, **config})
+        assert response.status_code == 202, response.text
+        return f"{exports}/{response.json()['id']}"
+
+    export = queue_export()
+    assert worker.run_once()
+    report = client.get(export).json()["report"]
+    if branch_input == "unknown-lot":
+        assert report["status"] == "BLOCKED", report
+        issue, = [item for item in report["issues"] if item["severity"] == "CRITICAL"]
+        assert issue["code"] == "SYNTHESIS_INTERMEDIATE_UNRESOLVED"
+        assert issue["first_stage"] == "synthesis_graph"
+        assert issue["material_id"] == branch_input and issue["source_locator"] == {"paragraph": 3}
+        assert client.post(f"{export}/acceptance", json=acceptance).status_code == 409
+        return
+
+    assert report["status"] == "PASSED", report
+    edges = report["verified_synthesis_links"]
+    assert len(edges) == 2 and {edge["material_id"] for edge in edges} == {"lot-M"}
+    assert len({edge["producer_record_id"] for edge in edges}) == 1
+    assert len({edge["record_id"] for edge in edges}) == 2
+    assert client.post(f"{export}/acceptance", json=acceptance).status_code == 200
+    response = client.get(f"{export}/document")
+    assert response.status_code == 200, response.text
+    doc = Document(io.BytesIO(response.content))
+    assert [p.text for p in doc.paragraphs].count("Shared material isolated once.") == 1
+    heading, = [p for p in doc.paragraphs if p.text == "Shared preparation"]
+    anchor, = heading._p.xpath("./w:bookmarkStart")
+    links = doc.element.body.xpath(".//w:hyperlink")
+    assert len(links) == 2
+    assert {link.get(qn("w:anchor")) for link in links} == {anchor.get(qn("w:name"))}
+
+    render = patent_docx.add_content
+
+    def break_first_reference(doc, content):
+        entries = list(content)
+        index = next(i for i, item in enumerate(entries)
+                     if isinstance(item, patent_docx.Text) and item.target is not None)
+        entries[index] = replace(entries[index], target=None)
+        render(doc, entries)
+
+    corrupt = queue_export(request_revision=str(uuid4()))
+    with monkeypatch.context() as patch:
+        patch.setattr(patent_docx, "add_content", break_first_reference)
+        assert worker.run_once()
+    invalid = client.get(corrupt).json()["report"]
+    assert invalid["status"] == "BLOCKED"
+    assert any(issue["code"] == "DOCX_SYNTHESIS_REFERENCE_MISMATCH" for issue in invalid["issues"])
+    assert client.post(f"{corrupt}/acceptance", json=acceptance).status_code == 409
+
+
+@pytest.mark.parametrize("setup", [8192], indirect=True)
+def test_two_point_formula_publishes_and_validates_but_requires_depiction_for_docx(setup):
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+
+    client, sessions, storage = setup
+    pid, analysis, _, _ = prepare_markush_analysis(setup, bridge_series=True)
+    base = f"/projects/{pid}"
+    assert AnalysisWorker(sessions, storage).run_once()
+    queued = client.post(f"{base}/analyses/{analysis}/markush", json={"series_name": "test series"})
+    assert queued.status_code == 202, queued.text
+    run_id = queued.json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"{base}/markush-variants", params={"run_id": run_id}).json()
+    variant, = variants["variants"]
+    assert variant["level"] == "A"
+    assert variant["model"]["group_ports"] == {"R1+R2": ["R1", "R2"]}
+    path = f"{base}/markush-runs/{run_id}/validation"
+    validation = client.post(path)
+    assert validation.status_code == 202, validation.text
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    checked, = client.get(path).json()["variants"]
+    assert checked["passed"] and checked["space"]["exact_distinct_structures"] == 2
+    assert {row["status"] for row in checked["coverage"]} == {"MATCH"}
+    decision = client.post(f"{base}/markush-variants/{variant['id']}/decision", json={
+        "validation_id": validation.json()["id"], "expected_version": 0, "decision": "APPROVE",
+        "reviewer_id": "chemist", "rationale": "Checked the observed structures.",
+    })
+    assert decision.status_code == 201, decision.text
+    result = client.post(f"{base}/drafts", json={"approval_id": decision.json()["id"]})
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "DRAFT_MULTIPOINT_DEPICTION_UNSUPPORTED"
 
 
 @pytest.mark.parametrize("setup", [8192], indirect=True)

@@ -74,6 +74,14 @@ class SynthesisStageAnnotation(Settings):
     procedure: list[DocxTextLocator] = Field(min_length=1)
     characterization: list[DocxTextLocator] = Field(default_factory=list)
     schemes: list[DocxImageLocator] = Field(default_factory=list)
+    inputs: list[AnnotationText] = Field(default_factory=list)
+    outputs: list[AnnotationText] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_material_ids(self):
+        if len(self.inputs) != len(set(self.inputs)) or len(self.outputs) != len(set(self.outputs)):
+            raise ValueError("A material identifier may only occur once per side of a stage")
+        return self
 
 
 class SynthesisAnnotation(Settings):
@@ -82,9 +90,12 @@ class SynthesisAnnotation(Settings):
     reviewer_id: AnnotationText
     rationale: AnnotationText
     stages: list[SynthesisStageAnnotation] = Field(min_length=1)
+    starting_materials: list[AnnotationText] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_assignments(self):
+        if len(self.starting_materials) != len(set(self.starting_materials)):
+            raise ValueError("Starting material identifiers must be unique")
         if len({stage.stage_id for stage in self.stages}) != len(self.stages):
             raise ValueError("Stage identifiers must be unique within the document annotation")
         assigned = set()

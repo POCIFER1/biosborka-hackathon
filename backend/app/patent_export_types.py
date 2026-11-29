@@ -7,7 +7,7 @@ from backend.app.markush_types import Label, Reason
 from backend.app.parsing_types import Settings
 
 STAGE = "patent_export"
-IMPLEMENTATION = "patent-export-v4"
+IMPLEMENTATION = "patent-export-v5"
 
 
 class SynthesisExportIssue(Problem):

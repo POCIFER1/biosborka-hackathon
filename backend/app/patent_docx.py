@@ -45,6 +45,8 @@ class Text:
     value: str
     style: str = "Normal"
     source: dict | None = None
+    bookmark: int | None = None
+    target: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,10 +102,16 @@ def activity_cells(row: dict, categories: dict, language: str) -> list[str]:
     ]
 
 
-def document_content(payload: dict, language: str, stages: dict | None = None):
+def document_content(payload: dict, language: str, stages: dict | None = None,
+                     dependencies: dict | None = None):
     title, compound, assay, raw, norm, category, field, value, categories = LABELS[language]
     claims = {claim["id"]: claim for claim in payload["claims"]}
     remaining = dict(stages or {})
+    dependencies = dependencies or {}
+    producers = {producer for refs in dependencies.values() for _, producer in refs}
+    targets = {origin["record_id"]: (number, stage["label"])
+               for number, (stage, origin, _) in enumerate(remaining.values(), 1)
+               if origin["record_id"] in producers}
     scheme_numbers = count(1)
     yield Text(payload.get("document_title", title), "Title")
     for section in payload["sections"]:
@@ -128,7 +136,19 @@ def document_content(payload: dict, language: str, stages: dict | None = None):
                                         "SYNTHESIS_STAGE_WRONG_BLOCK",
                                         "Place the confirmed stage in its compound example.", source,
                                     )
-                                yield Text(stage["label"], "Heading 3", source)
+                                record_id = source["record_id"]
+                                target = targets.get(record_id)
+                                yield Text(stage["label"], "Heading 3", source,
+                                           bookmark=target[0] if target else None)
+                                for material, producer in dependencies.get(record_id, ()):
+                                    bookmark, producer_label = targets[producer]
+                                    message = (f"Получение материала {material} — {producer_label}"
+                                               if language == "ru"
+                                               else f"Preparation of {material} — {producer_label}")
+                                    yield Text(message, source={
+                                        **source, "material_id": material,
+                                        "producer_record_id": producer,
+                                    }, target=bookmark)
                                 for item in stage["fragments"]:
                                     yield Text(item["text"], source={
                                         **source, "source_locator": item["locator"],
@@ -225,11 +245,31 @@ def template(language: str, title: str | None = None):
     return doc
 
 
+def bookmark_name(number: int) -> str:
+    return f"SynthesisStage_{number}"
+
+
 def add_content(doc, content):
     for item in content:
         match item:
             case Text():
-                paragraph = doc.add_paragraph(item.value, style=item.style)
+                paragraph = doc.add_paragraph(style=item.style)
+                if item.bookmark is not None:
+                    start = OxmlElement("w:bookmarkStart")
+                    start.set(qn("w:id"), str(item.bookmark))
+                    start.set(qn("w:name"), bookmark_name(item.bookmark))
+                    paragraph._p.append(start)
+                run = paragraph.add_run(item.value)
+                if item.bookmark is not None:
+                    end = OxmlElement("w:bookmarkEnd")
+                    end.set(qn("w:id"), str(item.bookmark))
+                    paragraph._p.append(end)
+                if item.target is not None:
+                    link = OxmlElement("w:hyperlink")
+                    link.set(qn("w:anchor"), bookmark_name(item.target))
+                    run.underline = True
+                    link.append(run._r)
+                    paragraph._p.append(link)
                 if item.style == "Heading 1" and item.value in {"CLAIMS", "ABSTRACT"}:
                     paragraph.paragraph_format.page_break_before = True
             case Grid():
@@ -283,6 +323,22 @@ def verify_content(doc, expected):
                         raise SynthesisExportIssue("DOCX_SYNTHESIS_STAGE_MISMATCH",
                                                    "Restore the confirmed stage content.", item.source)
                     raise ValueError("Paragraph differs")
+                if item.target is not None:
+                    links = paragraph._p.xpath("./w:hyperlink")
+                    if ([link.get(qn("w:anchor")) for link in links] != [bookmark_name(item.target)]
+                            or links[0].get(qn("r:id")) is not None):
+                        raise SynthesisExportIssue("DOCX_SYNTHESIS_REFERENCE_MISMATCH",
+                                                   "Restore the link to the producing stage.",
+                                                   item.source)
+                if item.bookmark is not None:
+                    starts = paragraph._p.xpath("./w:bookmarkStart")
+                    ends = paragraph._p.xpath("./w:bookmarkEnd")
+                    if ([(node.get(qn("w:id")), node.get(qn("w:name"))) for node in starts]
+                            != [(str(item.bookmark), bookmark_name(item.bookmark))]
+                            or [node.get(qn("w:id")) for node in ends] != [str(item.bookmark)]):
+                        raise SynthesisExportIssue("DOCX_SYNTHESIS_BOOKMARK_MISMATCH",
+                                                   "Restore the anchor of the producing stage.",
+                                                   item.source)
             case Grid():
                 table = body[index]
                 if (not isinstance(table, Table)
@@ -310,8 +366,9 @@ def verify_content(doc, expected):
         raise ValueError("Image count differs")
 
 
-def assemble_docx(payload: dict, language: str, *, stages: dict | None = None) -> bytes:
-    content = list(document_content(payload, language, stages))
+def assemble_docx(payload: dict, language: str, *, stages: dict | None = None,
+                  dependencies: dict | None = None) -> bytes:
+    content = list(document_content(payload, language, stages, dependencies))
     for item in content:
         if isinstance(item, Grid):
             strings = (value for row in item.rows for value in row)
