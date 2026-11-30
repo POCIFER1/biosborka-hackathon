@@ -75,6 +75,8 @@ def match_run(db: Session, project_id: UUID, run_id: UUID, *, lock: bool = False
         raise problem("MATCH_RUN_NOT_FOUND", "Match run does not exist", 404)
     if job.status != "SUCCEEDED":
         raise problem("MATCH_NOT_PUBLISHED", "Match results are unavailable", 409)
+    from backend.app.discovery_lineage import require_current_matching
+    require_current_matching(db, job)
     return job
 
 

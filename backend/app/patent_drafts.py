@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from backend.app.db import DatasetRevision, ExtractedRecord, Job, PatentDraft
+from backend.app.draft_checkpoints import CheckpointStore
 from backend.app.domain import Problem
 from backend.app.intake import digest, require_project
 from backend.app.knowledge import enabled, published_context
@@ -53,6 +54,9 @@ def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
                   *, llm_version: str | None = None) -> Job:
     resolved = require_approved_markush(db, project_id, settings.approval_id)
     require_formula_depiction(resolved.model)
+    for member in resolved.members:
+        from backend.app.markush_types import MarkushModel
+        require_formula_depiction(MarkushModel.model_validate(member["model"]))
     approval = resolved.approval
     revision = db.get(DatasetRevision, approval.dataset_revision_id)
     config = {
@@ -60,6 +64,7 @@ def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
             mode="json", exclude=None if settings.drafting_context_ids else {"drafting_context_ids"},
         ),
         "template_version": TEMPLATE_VERSION,
+        "generation_version": "formula-sets-checkpoints-v1",
         "llm_version": llm_version if settings.suggest_prose else None,
         "prompt_version": PROMPT_VERSION if settings.suggest_prose else None,
         "context_hashes": context_hashes(contexts_for(db, project_id, settings)),
@@ -178,6 +183,34 @@ class LeaseLost(Exception):
     pass
 
 
+def regenerate_block(db, project_id, draft_id, block_id, request):
+    from backend.app.db import DraftCheckpoint
+    from backend.app.patent_exports import current_inputs
+    current, _, _, _, _, _ = current_inputs(db, project_id, draft_id, request.expected_version)
+    saved = db.get(DraftCheckpoint, (draft_id, "block:" + block_id))
+    if saved is None or saved.project_id != project_id:
+        raise problem("BLOCK_CHECKPOINT_UNAVAILABLE", "No original checkpoint exists for this block")
+    if digest(saved.payload) != saved.output_hash:
+        raise problem("CHECKPOINT_CORRUPT", "Checkpoint checksum mismatch")
+    payload = deepcopy(current.payload)
+    found = False
+    for section in payload["sections"]:
+        for index, item in enumerate(section["blocks"]):
+            if item["id"] == block_id:
+                section["blocks"][index] = deepcopy(saved.payload)
+                found = True
+    if not found:
+        raise problem("DRAFT_BLOCK_NOT_FOUND", "Select a block from the current plan", 404)
+    payload["edit"] = {"based_on_version": current.version, "changed_block_ids": [block_id],
+                       "editor_id": request.editor_id, "rationale": request.rationale}
+    row = PatentDraft(id=current.id, version=current.version + 1, project_id=project_id,
+                      approval_id=current.approval_id, dataset_revision_id=current.dataset_revision_id,
+                      payload=payload)
+    db.add(row)
+    db.flush()
+    return {**payload, **draft_output(row, {"status": "REVIEW_REQUIRED", "stale_reason": None})}
+
+
 class DraftWorker(Worker):
     stage = STAGE
     implementation = IMPLEMENTATION
@@ -224,14 +257,20 @@ class DraftWorker(Worker):
             for source in attempt.inputs:
                 checkpoint()
                 self.storage.verify(source["storage_key"], source["sha256"], source["size"])
+            saved = CheckpointStore(self, attempt)
             payload = build_draft(approved.model, ids, str(approval.id), manifest, checked["coverage"],
-                                  validation["evidence"], synthesis, settings, contexts, checkpoint)
+                                  validation["evidence"], synthesis, settings, contexts, checkpoint,
+                                  formula_members=approved.members, artifact_cache=saved.artifact)
+            payload = saved.materialize(payload)
             requested_model = attempt.config["llm_version"]
             if settings.suggest_prose:
                 suggestion = None
                 if self.llm is not None and self.llm.version == requested_model:
-                    suggestion = summary_suggestion(self.llm, settings.language,
-                                                    CAPTIONS[settings.language]["formula"])
+                    suggestion = saved.artifact("$summary-suggestion",
+                        {"provider": requested_model, "language": settings.language,
+                         "prompt_version": PROMPT_VERSION}, lambda: {"suggestion": summary_suggestion(
+                             self.llm, settings.language, CAPTIONS[settings.language]["formula"])
+                         })["suggestion"]
                 if suggestion is None:
                     payload["issues"].append({"code": "DRAFT_PROSE_SUGGESTION_UNAVAILABLE"})
                 else:

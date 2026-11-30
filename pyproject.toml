@@ -29,6 +29,9 @@ build-backend = "setuptools.build_meta"
 include = ["backend*"]
 namespaces = false
 
+[tool.setuptools.package-data]
+"backend.app" = ["discovery_review.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

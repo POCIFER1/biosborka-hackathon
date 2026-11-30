@@ -33,6 +33,131 @@ AUTH = {"Authorization": "Bearer integration-test"}
 CSV = b"id,value\n1,2\n"
 
 
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+@pytest.mark.parametrize("pdf_routes", [False, True])
+def test_formula_set_claims_checkpoints_resume_and_export(setup, monkeypatch, pdf_routes):
+    from backend.app.draft_checkpoints import CheckpointStore
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, _ = prepare_markush_analysis(setup, draft_records=True, pdf_routes=pdf_routes)
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"/projects/{pid}/analyses/{aid}/markush",
+                      json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"/projects/{pid}/markush-variants", params={"run_id": run}).json()["variants"]
+    validation = client.post(f"/projects/{pid}/markush-runs/{run}/validation").json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    approval = client.post(f"/projects/{pid}/markush-runs/{run}/approval-sets", json={
+        "variant_ids": [item["id"] for item in variants], "expected_version": 0,
+        "validation_id": validation, "reviewer_id": "test-expert",
+        "rationale": "Synthetic finite scope and narrowing reviewed",
+    })
+    assert approval.status_code == 201, approval.text
+    assert len(approval.json()["formula_members"]) == 2
+    queued = client.post(f"/projects/{pid}/drafts", json={"approval_id": approval.json()["id"]})
+    assert queued.status_code == 202, queued.text
+    draft_id = queued.json()["id"]
+    path = f"/projects/{pid}/drafts/{draft_id}"
+    artifact = CheckpointStore.artifact
+
+    def fail_after_saved_block(self, key, context, generate):
+        result = artifact(self, key, context, generate)
+        if key.startswith("block:"):
+            raise RuntimeError("Simulated worker failure after committed block")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CheckpointStore, "artifact", fail_after_saved_block)
+        assert DraftWorker(sessions, storage).run_once()
+    assert client.get(f"/runs/{draft_id}").json()["status"] == "FAILED"
+    plan = client.get(path + "/plan").json()
+    assert plan["plan"] and len(plan["completed_block_ids"]) == 1
+    assert client.post(path + "/resume").status_code == 202
+    with monkeypatch.context() as patch:
+        def no_regeneration(*args, **kwargs):
+            raise AssertionError("Completed chemical drawings must be reused")
+        patch.setattr("backend.app.patent_generation.depict", no_regeneration)
+        assert DraftWorker(sessions, storage).run_once()
+    result = client.get(path).json()
+    assert result["version"] == 1
+    formulas = [item for section in result["sections"] for item in section["blocks"]
+                if item["kind"] == "formula"]
+    assert len(formulas) == 2
+    assert result["claims"][1]["dependency_ids"] == ["claim-1"]
+    assert result["formula_relations"][0]["relation"] == "SUBSET"
+    assert client.post(path + "/resume").status_code == 409
+    exported = client.post(path + "/exports", json={"expected_version": 1})
+    assert exported.status_code == 202, exported.text
+    assert ExportWorker(sessions, storage).run_once()
+    report = client.get(f"/runs/{exported.json()['id']}").json()
+    assert report["result"]["status"] == "PASSED", report
+    filing = client.post(path + "/exports", json={"expected_version": 1,
+                                                  "purpose": "FILING_REVIEW"})
+    assert filing.status_code == 202, filing.text
+    assert filing.json()["id"] != exported.json()["id"]
+    assert ExportWorker(sessions, storage).run_once()
+    filing_report = client.get(f"/runs/{filing.json()['id']}").json()["result"]
+    assert filing_report["status"] == "BLOCKED"
+    assert "FORMULA_CRITERIA_REVIEW_MISSING" in {item["code"] for item in filing_report["issues"]}
+    restored = client.post(path + "/blocks/summary-intro/regenerate", json={
+        "expected_version": 1, "editor_id": "test-expert", "rationale": "Restore original template block"})
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["version"] == 2
+    assert restored.json()["sections"] == result["sections"]
+    assert client.post(path + "/blocks/summary-intro/regenerate", json={
+        "expected_version": 1, "editor_id": "test-expert", "rationale": "Stale edit"}).status_code == 409
+    from backend.app.db import PatentDraft
+    with sessions.begin() as db:
+        row = db.get(PatentDraft, (UUID(draft_id), 2))
+        from copy import deepcopy
+        corrupted = deepcopy(row.payload)
+        corrupted["sections"][1]["blocks"] = [item for item in corrupted["sections"][1]["blocks"]
+                                               if item["id"] != "formula-definition-2"]
+        row.payload = corrupted
+    rejected = client.post(path + "/exports", json={"expected_version": 2})
+    assert ExportWorker(sessions, storage).run_once()
+    blocked = client.get(f"/runs/{rejected.json()['id']}").json()["result"]
+    assert blocked["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+def test_formula_set_migration_preserves_legacy_approval_without_expansion(setup):
+    from backend.app.db import MarkushReview
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_review import require_approved_markush
+    from backend.app.markush_validation import MarkushValidationWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, _ = prepare_markush_analysis(setup)
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"/projects/{pid}/analyses/{aid}/markush",
+                      json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variant = client.get(f"/projects/{pid}/markush-variants", params={"run_id": run}).json()["variants"][0]
+    validation = client.post(f"/projects/{pid}/markush-runs/{run}/validation").json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    approval = client.post(f"/projects/{pid}/markush-variants/{variant['id']}/decision", json={
+        "decision": "APPROVE", "expected_version": 0, "validation_id": validation,
+        "reviewer_id": "test-expert", "rationale": "Legacy observed-only scope",
+    }).json()
+    with sessions() as db:
+        before = require_approved_markush(db, UUID(pid), UUID(approval["id"]))
+        counts = [db.scalar(select(func.count()).select_from(table))
+                  for table in (SourceFile, ExtractedRecord, MarkushReview)]
+    command.downgrade(Config("alembic.ini"), "0010")
+    command.upgrade(Config("alembic.ini"), "head")
+    with sessions() as db:
+        after = require_approved_markush(db, UUID(pid), UUID(approval["id"]))
+        assert after.model == before.model and after.members == ()
+        assert after.approval.id == before.approval.id
+        assert counts == [db.scalar(select(func.count()).select_from(table))
+                          for table in (SourceFile, ExtractedRecord, MarkushReview)]
+
+
 def knowledge_spec(project_id=None, **changes):
     return CorpusInput.model_validate({
         "name": "External fixtures", "version": "1", "project_id": project_id,
@@ -217,6 +342,83 @@ def project(client):
     response = client.post("/projects", json={"name": "Тест", "config": {"schema": 1}})
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_automatic_preparation_without_manual_mapping(setup, ambiguous):
+    from backend.app.discovery_jobs import DiscoveryWorker
+    from test_source_discovery import structures, results_document
+
+    client, sessions, storage = setup
+    pid = project(client)
+    for name, blob in [("random.sdf", structures(properties=not ambiguous)),
+                       ("random.docx", results_document())]:
+        assert upload(client, pid, name, blob).status_code == 201
+    intake = enqueue(client, pid)["id"]
+    assert client.post(f"/runs/{intake}/prepare").status_code == 409
+    assert Worker(sessions, storage).run_once()
+    queued = client.post(f"/runs/{intake}/prepare")
+    assert queued.status_code == 202, queued.text
+    discovery_id = queued.json()["id"]
+    assert client.post(f"/runs/{intake}/prepare").json()["id"] == discovery_id
+    assert DiscoveryWorker(sessions, storage).run_once()
+    discovered = client.get(f"/runs/{discovery_id}").json()
+    assert discovered["status"] == "SUCCEEDED", discovered
+    plan = discovered["result"]
+    assert plan["status"] == ("NEEDS_REVIEW" if ambiguous else "READY_FOR_EXTRACTION")
+    parse_id = plan["parse_run_id"]
+    assert ParseWorker(sessions, storage).run_once()
+    parsed = client.get(f"/runs/{parse_id}").json()
+    assert parsed["status"] == "SUCCEEDED", parsed
+    if ambiguous:
+        assert "match_run_id" not in parsed["result"]
+        assert not MatchWorker(sessions, storage).run_once()
+    else:
+        assert MatchWorker(sessions, storage).run_once()
+        match_id = parsed["result"]["match_run_id"]
+        decisions = client.get(f"/projects/{pid}/matches", params={"run_id": match_id}).json()
+        links = [row for row in decisions if row["relation"] == "RESULT_FOR_COMPOUND"]
+        assert len(links) == 2
+        assert all(row["status"] == "CONFIRMED_ALGORITHMIC" for row in links)
+    assert client.post(f"/runs/{intake}/prepare").status_code == 200
+    assert not DiscoveryWorker(sessions, storage).run_once()
+    from backend.app.db import Project
+    with sessions() as db:
+        assert db.get(Project, UUID(pid)).config == {"schema": 1}
+        assert db.scalar(select(func.count()).select_from(Job).where(Job.stage == "source_discovery")) == 1
+
+
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+def test_automatic_discovery_handoff_is_atomic_after_failure(setup, monkeypatch):
+    from backend.app import discovery_jobs
+    from test_source_discovery import structures, results_document
+
+    client, sessions, storage = setup
+    pid = project(client)
+    upload(client, pid, "graphs.sdf", structures())
+    upload(client, pid, "measurements.docx", results_document())
+    intake = enqueue(client, pid)["id"]
+    Worker(sessions, storage).run_once()
+    discovery_id = client.post(f"/runs/{intake}/prepare").json()["id"]
+    original = discovery_jobs.enqueue_parse
+
+    def fail_after_enqueue(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("Simulated failure before publishing the handoff")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery_jobs, "enqueue_parse", fail_after_enqueue)
+        assert discovery_jobs.DiscoveryWorker(sessions, storage).run_once()
+    state = client.get(f"/runs/{discovery_id}").json()
+    assert state["status"] == "QUEUED" and state["result"] is None
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Job).where(Job.stage == "parse")) == 0
+    assert discovery_jobs.DiscoveryWorker(sessions, storage).run_once()
+    result = client.get(f"/runs/{discovery_id}").json()
+    assert result["attempts"] == 2 and result["result"]["parse_run_id"]
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Job).where(Job.stage == "parse")) == 1
 
 
 def upload(client, project_id, name="results.csv", content=CSV):
@@ -689,7 +891,7 @@ def test_context_review_search_approval_history_and_conflicts(setup):
 
 def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
                              review_unmatched=False, knowledge_enabled=False, routes=False,
-                             branch_input=None, bridge_series=False):
+                             branch_input=None, bridge_series=False, pdf_routes=False):
     from rdkit import Chem
 
     client, sessions, storage = setup
@@ -705,6 +907,13 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
         "series.sdf": {"sdf_id_property": "CODE", "sdf_namespace": "chem"},
     }
     match_files = {}
+    if pdf_routes:
+        from test_pdf_synthesis import pdf_route_fixture
+        data, annotation = pdf_route_fixture()
+        annotation["compound_namespace"] = "chem"
+        annotation["stages"][0]["compound_id"] = "A"
+        assert upload(client, pid, "route.pdf", data).status_code == 201
+        parse_files["route.pdf"] = {"synthesis_annotation": annotation}
     if branch_input is not None:
         document = Document()
         for text in ("Shared material isolated once.", "Synthetic procedure for branch A.",
@@ -1298,16 +1507,26 @@ def test_export_shared_intermediate_links_to_one_preparation(setup, monkeypatch,
     assert client.post(f"{corrupt}/acceptance", json=acceptance).status_code == 409
 
 
-@pytest.mark.parametrize("setup", [8192], indirect=True)
-def test_two_point_formula_publishes_and_validates_but_requires_depiction_for_docx(setup):
+@pytest.mark.parametrize("setup", [1024 * 1024], indirect=True)
+@pytest.mark.parametrize("typed", [False, True])
+def test_two_point_formula_publishes_and_validates_with_reviewed_docx_for_typed_case(setup, typed):
+    from io import BytesIO
+
+    from docx import Document
+
     from backend.app.markush import MarkushWorker
     from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
 
     client, sessions, storage = setup
     pid, analysis, _, _ = prepare_markush_analysis(setup, bridge_series=True)
     base = f"/projects/{pid}"
     assert AnalysisWorker(sessions, storage).run_once()
-    queued = client.post(f"{base}/analyses/{analysis}/markush", json={"series_name": "test series"})
+    queued = client.post(f"{base}/analyses/{analysis}/markush", json={
+        "series_name": "test series",
+        "scaffold_source": "fragment_scaffold" if typed else "selected_core",
+    })
     assert queued.status_code == 202, queued.text
     run_id = queued.json()["id"]
     assert MarkushWorker(sessions, storage).run_once()
@@ -1328,8 +1547,31 @@ def test_two_point_formula_publishes_and_validates_but_requires_depiction_for_do
     })
     assert decision.status_code == 201, decision.text
     result = client.post(f"{base}/drafts", json={"approval_id": decision.json()["id"]})
-    assert result.status_code == 409
-    assert result.json()["detail"]["code"] == "DRAFT_MULTIPOINT_DEPICTION_UNSUPPORTED"
+    if not typed:
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == "DRAFT_MULTIPOINT_DEPICTION_UNSUPPORTED"
+        return
+    assert variant["model"]["group_kinds"] == {"R1+R2": "LINKER"}
+    assert result.status_code == 202, result.text
+    assert DraftWorker(sessions, storage).run_once()
+    draft = f"{base}/drafts/{result.json()['id']}"
+    version = client.get(draft).json()["version"]
+    queued_export = client.post(f"{draft}/exports", json={"expected_version": version})
+    assert queued_export.status_code == 202, queued_export.text
+    assert ExportWorker(sessions, storage).run_once()
+    export = f"{draft}/exports/{queued_export.json()['id']}"
+    export_result = client.get(export).json()
+    assert export_result["report"]["status"] == "PASSED", export_result["report"]["issues"]
+    assert export_result["report"]["document_completeness"]["counts"] == {"RENDERED": 6}
+    assert client.get(f"{export}/document").status_code == 409
+    accepted = client.post(f"{export}/acceptance", json={
+        "reviewer_id": "chemist", "rationale": "Checked the definition and both port labels.",
+    })
+    assert accepted.status_code == 200, accepted.text
+    response = client.get(f"{export}/document")
+    assert response.status_code == 200
+    doc = Document(BytesIO(response.content))
+    assert sum("linker fragment R1+R2" in paragraph.text for paragraph in doc.paragraphs) == 2
 
 
 @pytest.mark.parametrize("setup", [8192], indirect=True)

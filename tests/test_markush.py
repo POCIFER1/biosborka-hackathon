@@ -91,6 +91,27 @@ def test_aromatic_two_point_markush_roundtrips_from_published_model():
     assert not generate(incomplete)["variants"]
 
 
+def test_typed_fragment_markush_rebuilds_scope_and_rejects_changed_assignment():
+    targets = ["FC1C(Cl)OCC1", "FC1C(Cl)OCCC1"]
+    data = inputs(targets, "[*:1]C(F)C(Cl)[*:2]")
+    options = {"scaffold_source": "fragment_scaffold"}
+    variant, = generate(data, **options)["variants"]
+    model = MarkushModel.model_validate(variant["model"])
+    assert model.group_kinds == {"R1+R2": "LINKER"}
+    assert variant["space"]["exact_distinct_structures"] == len(targets)
+    engine = RDKitMarkushEngine()
+    assert all(engine.match(model, target).status == "MATCH" for target in targets)
+    assert engine.match(model, "FC1C(Cl)OCCCC1").status == "NO_MATCH"
+    wrong_kind = model.model_copy(update={"group_kinds": {"R1+R2": "RING"}})
+    assert engine.match(wrong_kind, targets[0]).status == "UNKNOWN"
+
+    assignments = data[0]["fragment_scaffold"]["observed_assignments"]
+    assignments[0]["groups"] = assignments[1]["groups"]
+    result = generate(data, **options)
+    assert not result["variants"]
+    assert "MARKUSH_ROUNDTRIP_MISMATCH" in {issue["code"] for issue in result["issues"]}
+
+
 def test_generates_observed_recombined_and_approved_class_levels():
     data = inputs()
     options = {

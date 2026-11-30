@@ -1,10 +1,11 @@
 import os
+from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 from sqlalchemy import select
@@ -19,6 +20,9 @@ from backend.app.db import (
     Project, SourceFile,
 )
 from backend.app.domain import Problem
+from backend.app.discovery_jobs import enqueue_discovery
+from backend.app.discovery_review_types import DiscoveryReviewInput
+from backend.app import discovery_reviews
 from backend.app.intake import Intake, require_project
 from backend.app.knowledge import enqueue_context, published_context
 from backend.app.knowledge_types import ContextBundle, ContextRequest
@@ -131,6 +135,13 @@ def create_app(
 
     app = FastAPI(title="ХимРар", version="0.1.0", dependencies=[Depends(auth)])
     app.add_middleware(BodyLimit, max_bytes=storage.max_bytes)
+    review_ui = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @review_ui.get("/")
+    def discovery_review_page():
+        return FileResponse(Path(__file__).with_name("discovery_review.html"), media_type="text/html")
+
+    app.mount("/discovery-review", review_ui)
     intake = Intake(sessions, storage)
     suggestion_port = suggestion_port if suggestion_port is not None else review.DisabledSuggestion()
 
@@ -185,6 +196,26 @@ def create_app(
             if job.status in {"SUCCEEDED", "FAILED"}:
                 response.status_code = 200
             return job
+
+    @app.post("/runs/{run_id}/prepare", status_code=202, response_model=RunOutput)
+    def prepare(run_id: UUID, response: Response):
+        with sessions.begin() as db:
+            job = enqueue_discovery(db, run_id, extractor_version=extractor_version)
+            if job.status in {"SUCCEEDED", "FAILED"}:
+                response.status_code = 200
+            return job
+
+    discovery_path = "/projects/{project_id}/discovery-runs/{run_id}"
+
+    @app.get(discovery_path + "/questions")
+    def discovery_questions(project_id: UUID, run_id: UUID):
+        with sessions() as db:
+            return discovery_reviews.review_state(db, project_id, run_id)
+
+    @app.post(discovery_path + "/answers", status_code=201)
+    def discovery_answers(project_id: UUID, run_id: UUID, body: DiscoveryReviewInput):
+        with sessions.begin() as db:
+            return discovery_reviews.save_review(db, project_id, run_id, body)
 
     @app.get("/runs/{run_id}/records")
     def records(
@@ -374,7 +405,62 @@ def create_app(
         with sessions.begin() as db:
             return save_review(db, project_id, variant_id, body)
 
+    from backend.app.markush_review import ApprovalSetInput
+
+    @app.post("/projects/{project_id}/markush-runs/{run_id}/approval-sets", status_code=201)
+    def approve_formula_set(project_id: UUID, run_id: UUID, body: ApprovalSetInput):
+        from backend.app.markush_review import variant_for
+        with sessions.begin() as db:
+            primary = variant_for(db, project_id, body.variant_ids[0])
+            if primary.run_id != run_id:
+                raise Problem("FORMULA_SET_RUN_MISMATCH", "Select formulas from this run", 422)
+            return save_review(db, project_id, primary.id, ReviewInput(
+                decision="APPROVE", expected_version=body.expected_version,
+                validation_id=body.validation_id, reviewer_id=body.reviewer_id,
+                rationale=body.rationale, additional_variant_ids=body.variant_ids[1:],
+                formula_uses=body.formula_uses, formula_rationales=body.formula_rationales,
+                formula_criteria=body.formula_criteria))
+
     drafts_path = "/projects/{project_id}/drafts"
+
+    from backend.app.patent_types import BlockRegenerate
+
+    @app.post(drafts_path + "/{draft_id}/blocks/{block_id}/regenerate", status_code=201)
+    def regenerate_draft_block(project_id: UUID, draft_id: UUID, block_id: str, body: BlockRegenerate):
+        from backend.app.patent_drafts import regenerate_block
+        with sessions.begin() as db:
+            return regenerate_block(db, project_id, draft_id, block_id, body)
+
+    @app.get(drafts_path + "/{draft_id}/plan")
+    def draft_plan(project_id: UUID, draft_id: UUID):
+        from backend.app.db import DraftCheckpoint
+        with sessions() as db:
+            job = db.scalar(select(Job).filter_by(project_id=project_id, id=draft_id,
+                                                stage="patent_draft"))
+            if job is None:
+                raise Problem("DRAFT_NOT_FOUND", "Draft job does not exist", 404)
+            rows = list(db.scalars(select(DraftCheckpoint).filter_by(project_id=project_id,
+                                                                    run_id=draft_id)))
+            plan = next((row.payload for row in rows if row.block_id == "$plan"), None)
+            ready = {row.block_id.removeprefix("block:") for row in rows
+                     if row.block_id.startswith("block:")}
+            return {"run_id": draft_id, "status": job.status, "plan": plan,
+                    "completed_block_ids": sorted(ready)}
+
+    @app.post(drafts_path + "/{draft_id}/resume", status_code=202)
+    def resume_draft(project_id: UUID, draft_id: UUID):
+        from backend.app.markush_review import require_approved_markush
+        with sessions.begin() as db:
+            require_project(db, project_id, lock=True)
+            job = db.scalar(select(Job).filter_by(project_id=project_id, id=draft_id,
+                                                stage="patent_draft").with_for_update())
+            if job is None:
+                raise Problem("DRAFT_NOT_FOUND", "Draft job does not exist", 404)
+            require_approved_markush(db, project_id, UUID(job.config["request"]["approval_id"]))
+            if job.status != "FAILED":
+                raise Problem("DRAFT_NOT_FAILED", "Only a failed draft can be resumed", 409)
+            job.status, job.attempts, job.error, job.lease_until = "QUEUED", 0, None, None
+            return {"run_id": job.id, "status": job.status}
 
     @app.post(drafts_path, status_code=202, response_model=RunOutput)
     def create_draft(project_id: UUID, body: DraftRequest, response: Response):

@@ -15,7 +15,9 @@ from backend.app.patent_drafts import context_hashes, contexts_for, draft_row, p
 from backend.app.patent_export_types import (
     IMPLEMENTATION, STAGE, ExportAcceptance, ExportRequest, SynthesisExportIssue,
 )
-from backend.app.patent_final_checks import critical, disclosure_gaps, validate_draft
+from backend.app.patent_final_checks import (
+    critical, disclosure_gaps, document_object_report, document_objects, validate_draft,
+)
 from backend.app.patent_generation import build_draft
 from backend.app.patent_synthesis_export import load_synthesis_export
 from backend.app.patent_types import TEMPLATE_VERSION, DraftRequest
@@ -24,6 +26,7 @@ from backend.app.synthesis_completeness import (
     audit_synthesis, completeness_inputs, completeness_issues, completeness_report,
 )
 from backend.app.synthesis_routes import stage_dependencies
+from backend.app.patent_review_types import filing_criteria_gaps
 from backend.app.worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,7 @@ def enqueue_export(db: Session, project_id: UUID, draft_id: UUID, request: Expor
     draft, _, revision, _, _, _ = current_inputs(db, project_id, draft_id, request.expected_version)
     input_hash = digest(draft.payload)
     config = {"draft_id": str(draft_id), "draft_version": draft.version, "draft_sha256": input_hash,
+              "purpose": request.purpose, "jurisdiction": request.jurisdiction,
               "request_revision": str(request.request_revision) if request.request_revision else None}
     key = dict(project_id=project_id, stage=STAGE, implementation=IMPLEMENTATION,
                input_hash=input_hash, config_hash=digest(config))
@@ -127,7 +131,7 @@ def read_export(
     db: Session, storage: StoragePort, project_id: UUID, draft_id: UUID, validation_id: UUID,
 ) -> tuple[bytes, int]:
     job = require_validated(db, project_id, draft_id, validation_id,
-                            implementations=(IMPLEMENTATION, "patent-export-v4", "patent-export-v3",
+                            implementations=(IMPLEMENTATION, "patent-export-v6", "patent-export-v5", "patent-export-v4", "patent-export-v3",
                                              "patent-export-v2", "patent-export-v1"))
     accepted = db.get(PatentAcceptance, job.id)
     docx = job.result["docx"]
@@ -198,7 +202,11 @@ class ExportWorker(Worker):
                 _, _, revision, _, _, _ = load(db)
                 synthesis = pinned_synthesis(db, revision, set(ids))
             expected = build_draft(approved.model, ids, str(approval.id), manifest, checked["coverage"],
-                                   validation["evidence"], synthesis, settings, contexts, checkpoint)
+                                   validation["evidence"], synthesis, settings, contexts, checkpoint,
+                                   formula_members=approved.members)
+            if draft_config.get("generation_version"):
+                from backend.app.draft_checkpoints import disclosure_plan
+                expected["disclosure_plan"] = disclosure_plan(expected)
             report.update(numbering_map=expected["numbering_map"], fact_map=expected["fact_map"],
                           evidence=expected["evidence"])
             if "drafting_references" in expected:
@@ -211,6 +219,14 @@ class ExportWorker(Worker):
                     or payload.get("validation_id") != str(approval.validation_id)):
                 report["issues"].append(critical("DRAFT_METADATA_MISMATCH", "patent_draft",
                                                  "Regenerate the draft from approved inputs."))
+            objects = document_objects(expected, payload)
+            report["document_completeness"] = document_object_report(objects)
+            for item in objects:
+                if item["status"] != "READY_FOR_DOCX":
+                    report["issues"].append(critical(
+                        "DOCUMENT_OBJECT_COUNT_MISMATCH", "patent_draft",
+                        "Restore exactly one required object in its canonical block.", **item,
+                    ))
             if report["issues"]:
                 self.finish(attempt, report, problem("EXPORT_BLOCKED", "Draft validation found issues"))
                 return True
@@ -218,8 +234,24 @@ class ExportWorker(Worker):
                                     for section in payload["sections"] for block in section["blocks"]}
             report["issues"].extend({**item, "severity": "WARNING"} for item in expected["issues"])
             gaps = disclosure_gaps(payload)
+            claim_formula_ids = [item["variant_id"] for item in approved.members
+                                 if "CLAIMS" in item["uses"]] or [str(approval.variant_id)]
+            criteria_gaps = filing_criteria_gaps(approval.criteria_reviews or {}, claim_formula_ids,
+                                                attempt.config.get("jurisdiction", "PCT"))
+            report["patent_criteria_reviews"] = approval.criteria_reviews or {}
+            report["purpose"] = attempt.config.get("purpose", "STRUCTURAL_DRAFT")
+            report["jurisdiction"] = attempt.config.get("jurisdiction", "PCT")
+            report["legal_compliance"] = "NOT_DETERMINED"
+            report["filing_criteria_gaps"] = criteria_gaps
             report["filing_review"] = {"status": "GAPS_FOUND" if gaps else "EXPERT_REVIEW_REQUIRED",
                                        "gaps": gaps}
+            if report["purpose"] == "FILING_REVIEW" and (gaps or criteria_gaps):
+                report["issues"].extend(critical(
+                    item["code"], "expert_review", "Resolve the pinned disclosure/support gap.",
+                    details=item,
+                ) for item in [*gaps, *criteria_gaps])
+                self.finish(attempt, report, problem("EXPORT_BLOCKED", "Filing review has unresolved gaps"))
+                return True
             stages = load_synthesis_export(manifest, set(ids), self.storage, checkpoint)
             dependencies = stage_dependencies(stages)
             for source in attempt.inputs:
@@ -227,6 +259,9 @@ class ExportWorker(Worker):
                 self.storage.verify(source["storage_key"], source["sha256"], source["size"])
             content = assemble_docx(payload, settings.language, stages=stages,
                                     dependencies=dependencies)
+            for item in objects:
+                item["status"] = "RENDERED"
+            report["document_completeness"] = document_object_report(objects)
             if dependencies:
                 report["verified_synthesis_links"] = [
                     {"record_id": consumer, "material_id": material, "producer_record_id": producer}

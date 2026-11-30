@@ -5,6 +5,7 @@ from http.client import HTTPConnection, HTTPException
 from backend.app.knowledge_types import GUIDANCE_PROMPT
 from backend.app.knowledge_types import PROMPT_VERSION as GUIDANCE_VERSION
 from backend.app.parse_documents import PROMPT_VERSION
+from backend.app.automatic_documents import PROMPT as AUTO_PROMPT, PROMPT_VERSION as AUTO_VERSION
 from backend.app.patent_prose import PROMPT as DRAFT_PROMPT
 from backend.app.patent_prose import PROMPT_VERSION as DRAFT_VERSION
 
@@ -47,16 +48,19 @@ class OllamaExtractor:
 
     def extract(self, *, text: str, schema: dict, prompt_version: str) -> str:
         prompt = {PROMPT_VERSION: SYSTEM_PROMPT, GUIDANCE_VERSION: GUIDANCE_PROMPT,
-                  DRAFT_VERSION: DRAFT_PROMPT}.get(prompt_version)
+                  DRAFT_VERSION: DRAFT_PROMPT, AUTO_VERSION: AUTO_PROMPT}.get(prompt_version)
         if prompt is None:
             raise ValueError("Unrecognized extraction prompt")
         options = {"temperature": 0}
         timeout = 25
+        if prompt_version == AUTO_VERSION:
+            options.update(num_ctx=8192, num_predict=4096)
+            timeout = 55
         if prompt_version == GUIDANCE_VERSION:
             options.update(num_ctx=4096 if len(text) <= 3500 else 12288, num_predict=1600)
             timeout = 55
         payload = _ollama_post(self.port, "/api/chat", {
-            "model": self.model, "stream": False, "think": True, "format": schema,
+            "model": self.model, "stream": False, "think": prompt_version != AUTO_VERSION, "format": schema,
             "options": options,
             "messages": [
                 {"role": "system", "content": prompt},
@@ -69,6 +73,22 @@ class OllamaExtractor:
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise ValueError("Local extractor response has no JSON text")
         return message["content"]
+
+    def preflight(self):
+        from backend.app.document_translation import preflight_local_memory
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            connection.request("GET", "/api/ps")
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("Cannot inspect the local model runtime")
+            payload = json.loads(response.read(1024 * 1024))
+        finally:
+            connection.close()
+        if any(model.get("name") == self.model for model in payload.get("models", [])):
+            return
+        preflight_local_memory(self.port, self.model,
+                               int(os.getenv("CHIMRAR_LLM_MEMORY_RESERVE_MIB", "1024")))
 
 
 class OllamaEmbeddings:

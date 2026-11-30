@@ -8,7 +8,11 @@ from rdkit.Chem.Scaffolds import MurckoScaffold
 from rdkit.ML.Cluster import Butina
 
 from backend.app.chemical_types import AnalysisSettings, Structure
+from backend.app.fragment_scaffold import two_port_scaffold
 from backend.app.match_structures import exact_graph
+from backend.app.variable_scaffold import (
+    aromatic_atom_scaffold, graph, normalize_aromatic_atoms, read_fragment,
+)
 
 MATCH_LIMIT = 256
 MAX_SERIES_SIZE = 2000
@@ -50,8 +54,8 @@ def attachment_mapping(query, target, labelled, core_atoms, fragments, ports=Non
     )
     if len(matches) == MATCH_LIMIT:
         return None
-    core_indices = [a.GetIdx() for a in query.GetAtoms() if a.GetAtomicNum() != 0]
-    label_indices = [a.GetIdx() for a in query.GetAtoms() if a.GetAtomicNum() == 0]
+    label_indices = [atom.GetIdx() for atom in query.GetAtoms() if atom.GetAtomMapNum()]
+    core_indices = [atom.GetIdx() for atom in query.GetAtoms() if not atom.GetAtomMapNum()]
     ranks = Chem.CanonicalRankAtoms(target, breakTies=False)
     mappings = {}
     for match in matches:
@@ -365,6 +369,80 @@ def candidate_result(smarts, origin, issue, ids, usable, molecules, query, setti
     }
 
 
+def combined_scaffolds(ids, molecules, settings, checkpoint):
+    normalized = []
+    changed = False
+    for molecule in molecules:
+        checkpoint()
+        template, has_nitrogen = normalize_aromatic_atoms(molecule)
+        if template is None:
+            return {}
+        normalized.append(template)
+        changed |= has_nitrogen
+    if not changed or len(molecules) < 2:
+        return {}
+
+    smarts, issue = common_core(normalized, settings)
+    if issue:
+        return ({"variable_scaffold": {"status": "REVIEW_REQUIRED",
+                                       "issue": "ATOM_CORE_SEARCH_TIMEOUT"}}
+                if issue == "MCS_TIMEOUT" else {})
+    query = Chem.RWMol(Chem.MolFromSmarts(smarts))
+    aromatic_carbons = [
+        atom.GetIdx() for atom in query.GetAtoms()
+        if atom.GetAtomicNum() == 6
+        and sum(bond.GetBondType() == Chem.BondType.AROMATIC for bond in atom.GetBonds()) == 2
+    ]
+    if not aromatic_carbons:
+        return {}
+    for index in aromatic_carbons:
+        query.ReplaceAtom(index, Chem.AtomFromSmarts("[c,nH0+0]"))
+
+    checkpoint()
+    rows, warnings, unmatched = decompose(query, molecules, ids, settings, checkpoint)
+    if unmatched:
+        return {"variable_scaffold": {
+            "status": "REVIEW_REQUIRED", "issue": "ATOM_R_GROUP_DECOMPOSITION_INCOMPLETE",
+            "unmatched": unmatched, "warnings": warnings,
+        }}
+    if not rows or not rows[0]["groups"]:
+        return {}
+    targets = {key: graph(molecule) for key, molecule in zip(ids, molecules, strict=True)}
+    fragment_candidate = two_port_scaffold(rows, targets, checkpoint)
+    if fragment_candidate is not None and fragment_candidate["status"] == "VERIFIED_OBSERVED":
+        fragment_candidate["source_core_smarts"] = Chem.MolToSmarts(query)
+    results = {"fragment_scaffold": fragment_candidate} if fragment_candidate is not None else {}
+    if any(row["groups"].keys() != rows[0]["groups"].keys() for row in rows):
+        results["variable_scaffold"] = {
+            "status": "REVIEW_REQUIRED", "issue": "ATOM_R_GROUP_PORTS_UNSUPPORTED",
+        }
+        return results
+    split = rows[0]["has_two_point_fragments"]
+    cores = [read_fragment(row["core"]["smiles"], split=split) for row in rows]
+    if any(core is None for core in cores):
+        return results
+    decompositions = {
+        row["compound_id"]: (targets[row["compound_id"]], {
+            label: fragment["smiles"] for label, fragment in row["groups"].items()
+        })
+        for row in rows
+    }
+    candidate = aromatic_atom_scaffold(
+        ids, cores, checkpoint, decompositions=decompositions, split=split,
+    )
+    if candidate is not None:
+        candidate["source_core_smarts"] = Chem.MolToSmarts(query)
+        if split:
+            candidate["decomposed_compound_ids"] = [row["compound_id"] for row in rows]
+        if candidate["status"] == "VERIFIED_OBSERVED":
+            for assignment, row in zip(candidate["observed_assignments"], rows, strict=True):
+                assignment["decomposed_core_smiles"] = row["core"]["smiles"]
+                assignment["query_atom_map"] = row["query_atom_map"]
+                assignment["target_mol_block"] = row["target_mol_block"]
+        results["variable_scaffold"] = candidate
+    return results
+
+
 class RDKitEngine:
     version = rdBase.rdkitVersion
 
@@ -386,6 +464,10 @@ class RDKitEngine:
             else:
                 mols[structure.compound_id] = mol
         series = []
+        if settings.unified_series_name and not settings.series and len(mols) <= MAX_SERIES_SIZE:
+            series.append(self.analyze_series(settings.unified_series_name, list(mols), mols,
+                                               settings, checkpoint))
+            return {"series": series, "warnings": warnings, "input_order": sorted(mols)}
         for selection in settings.series:
             series.append(self.analyze_series(
                 selection.name, sorted(map(str, selection.compound_ids)), mols, settings,
@@ -458,9 +540,25 @@ class RDKitEngine:
             ),
         )
         warnings.extend(primary["warnings"])
+        scaffolds = {}
+        if len(usable) == len(ids):
+            variable_scaffold = aromatic_atom_scaffold(usable, molecules, checkpoint)
+            if variable_scaffold is not None:
+                scaffolds["variable_scaffold"] = variable_scaffold
+            else:
+                scaffolds = combined_scaffolds(usable, molecules, settings, checkpoint)
+            rows = primary["r_group_matrix"]
+            if (scaffolds.get("fragment_scaffold", {}).get("status") != "VERIFIED_OBSERVED"
+                    and len(rows) == len(ids) and any(row["has_two_point_fragments"] for row in rows)):
+                targets = {key: graph(mols[key]) for key in ids}
+                fragment_scaffold = two_port_scaffold(rows, targets, checkpoint)
+                if fragment_scaffold is not None:
+                    if fragment_scaffold["status"] == "VERIFIED_OBSERVED":
+                        fragment_scaffold["source_core_smarts"] = primary["smarts"]
+                    scaffolds["fragment_scaffold"] = fragment_scaffold
         return {"name": name, "compound_ids": ids, "selection": selection,
                 "cores": candidates, "selected_core_id": primary["core_id"],
                 "comparison_order": [candidate["core_id"] for candidate in ranked],
                 "candidate_limit_reached": len(candidates) == settings.max_core_candidates,
                 "r_group_matrix": primary["r_group_matrix"], "unmatched": primary["unmatched"],
-                "warnings": warnings}
+                "warnings": warnings, **scaffolds}

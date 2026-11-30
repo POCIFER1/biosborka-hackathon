@@ -1,6 +1,6 @@
 import json
 from base64 import b64decode
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from itertools import count
 
@@ -18,7 +18,7 @@ from docx.text.paragraph import Paragraph
 from backend.app.domain import Problem
 from backend.app.patent_export_types import STAGE, SynthesisExportIssue
 from backend.app.patent_final_checks import PLACEHOLDER
-from backend.app.patent_generation import CAPTIONS
+from backend.app.patent_generation import CAPTIONS, definition_text
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 LABELS = {
@@ -118,6 +118,16 @@ def document_content(payload: dict, language: str, stages: dict | None = None,
         yield Text(section["name"], "Heading 1")
         for block in section["blocks"]:
             match block["kind"]:
+                case "source_disclosure":
+                    yield Text(block["caption"], "Heading 2")
+                    yield Text(f"Source: {block['source_name']}. Original source order is retained.")
+                    for item in block["items"]:
+                        source = {"source_locator": item["locator"], "block_id": block["id"]}
+                        if item["kind"] == "text":
+                            yield Text(item["text"], source=source)
+                        else:
+                            yield Figure(f"Source scheme {next(scheme_numbers)}",
+                                         b64decode(item["image_png"], validate=True), source)
                 case "prose" | "abstract":
                     yield Text(block["text"])
                 case "formula" | "compound" as kind:
@@ -125,7 +135,20 @@ def document_content(payload: dict, language: str, stages: dict | None = None,
                                else block["caption"])
                     yield Figure(caption, b64decode(block["image_png"], validate=True))
                     if kind == "formula":
-                        yield Text(block["text"])
+                        definition = block["definition"]
+                        if "group_kinds" in definition:
+                            captions = CAPTIONS[language]
+                            yield Text(definition_text(definition, captions, list_permitted=False))
+                            yield Text(captions["permitted"], "Heading 2")
+                            ports = [*definition.get("atom_positions", {}),
+                                     *definition["group_ports"]]
+                            combinations = (definition["permitted_combinations"]
+                                            if definition["permitted_combinations"] is not None
+                                            else definition["stereo_reference_combinations"])
+                            yield Grid([ports, *[[row[port] for port in ports]
+                                                 for row in combinations]])
+                        else:
+                            yield Text(block["text"])
                     else:
                         yield Text(block["smiles"])
                         for fact_id, record in zip(block["fact_ids"][1:], block["records"], strict=True):
@@ -367,8 +390,13 @@ def verify_content(doc, expected):
 
 
 def assemble_docx(payload: dict, language: str, *, stages: dict | None = None,
-                  dependencies: dict | None = None) -> bytes:
+                  dependencies: dict | None = None, text_transform=None) -> bytes:
     content = list(document_content(payload, language, stages, dependencies))
+    if text_transform is not None:
+        content = [replace(item, value=text_transform(item.value)) if isinstance(item, Text)
+                   else replace(item, rows=[[text_transform(value) for value in row] for row in item.rows])
+                   if isinstance(item, Grid) else replace(item, caption=text_transform(item.caption))
+                   for item in content]
     for item in content:
         if isinstance(item, Grid):
             strings = (value for row in item.rows for value in row)
@@ -378,7 +406,8 @@ def assemble_docx(payload: dict, language: str, *, stages: dict | None = None,
             raise Problem("UNRESOLVED_PLACEHOLDER", "Resolve the placeholder in the draft content",
                           422, stage=STAGE)
     try:
-        doc = template(language, payload.get("document_title"))
+        title = payload.get("document_title")
+        doc = template(language, text_transform(title) if text_transform and title else title)
         add_content(doc, content)
         stream = BytesIO()
         doc.save(stream)

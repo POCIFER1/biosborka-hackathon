@@ -11,11 +11,12 @@ from backend.app.db import ChemicalAnalysis, DatasetRevision, Job, MarkushSeries
 from backend.app.domain import Problem, StoragePort
 from backend.app.intake import digest, require_project
 from backend.app.markush_engine import RDKitMarkushEngine
-from backend.app.markush_types import MarkushPort, MarkushSettings
+from backend.app.markush_hierarchy import compare_formulas
+from backend.app.markush_types import MarkushModel, MarkushPort, MarkushSettings
 from backend.app.worker import Worker
 
 STAGE = "markush"
-IMPLEMENTATION = "markush-v2"
+IMPLEMENTATION = "markush-v5"
 logger = logging.getLogger(__name__)
 
 
@@ -101,6 +102,17 @@ class MarkushWorker(Worker):
                               if item["name"] == settings.series_name)
                 manifest = revision.manifest
             result = self.engine.generate(series, manifest, settings, checkpoint)
+            result["formula_relations"] = []
+            for index, child in enumerate(result["variants"]):
+                for parent in result["variants"][index + 1:]:
+                    checkpoint()
+                    result["formula_relations"].append({
+                        "child_model_hash": digest(child["model"]),
+                        "parent_model_hash": digest(parent["model"]),
+                        **compare_formulas(MarkushModel.model_validate(child["model"]),
+                                           MarkushModel.model_validate(parent["model"]),
+                                           limit=settings.enumeration_limit),
+                    })
         except LeaseLost:
             return True
         except Problem as exc:

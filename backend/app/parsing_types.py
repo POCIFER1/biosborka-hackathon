@@ -16,6 +16,42 @@ class TableSettings(Settings):
     default_unit: str | None = None
     target_unit: str | None = None
     decimal_separator: str = Field(default=".", pattern=r"^[.,]$")
+    assay: dict[str, str] = Field(default_factory=dict)
+    register_samples: bool = False
+
+    @model_validator(mode="after")
+    def check_assay_fields(self):
+        if set(self.assay) - {"assay_id", "endpoint", "target", "method", "species",
+                              "cell_line", "conditions", "protocol_ref", "protocol_description"}:
+            raise ValueError("Only assay metadata may be supplied as constant fields")
+        if self.register_samples and not {"id", "compound_id"} <= self.columns.keys():
+            raise ValueError("Sample registration requires sample and compound identifiers")
+        return self
+
+
+class DocumentResultTable(Settings):
+    table: int = Field(ge=1)
+    header_rows: int = Field(default=1, ge=0)
+    column_pairs: list[tuple[int, int]] = Field(min_length=1, max_length=50)
+    namespace: str = Field(min_length=1)
+    assay: dict[str, str] = Field(min_length=1)
+    unit: str = Field(min_length=1)
+    decimal_separator: str = Field(default=".", pattern=r"^[.,]$")
+    protocol_paragraphs: list[int] = Field(default_factory=list)
+    register_samples: bool = False
+    compound_column: int | None = Field(default=None, ge=1)
+    batch_column: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def valid_addresses(self):
+        cells = [column for pair in self.column_pairs for column in pair]
+        if any(column < 1 for column in cells) or len(cells) != len(set(cells)):
+            raise ValueError("Result column pairs require distinct positive indices")
+        if any(index < 1 for index in self.protocol_paragraphs):
+            raise ValueError("Protocol paragraph indices are positive")
+        if self.register_samples and self.compound_column is None:
+            raise ValueError("Sample registration requires a compound column")
+        return self
 
 
 class SynthesisSettings(Settings):
@@ -62,8 +98,27 @@ class DocxImageLocator(DocxTextLocator):
     image: DocxIndex
 
 
+class PdfTextLocator(Settings):
+    page: DocxIndex
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def ordered_span(self):
+        if self.end <= self.start:
+            raise ValueError("Empty PDF span")
+        return self
+
+
+class PdfImageLocator(Settings):
+    page: DocxIndex
+    image: DocxIndex
+    operators: list[DocxIndex] = Field(min_length=1)
+
+
 def locator_key(locator: dict) -> tuple:
-    return tuple(sorted(locator.items()))
+    return tuple(sorted((key, tuple(value) if isinstance(value, list) else value)
+                        for key, value in locator.items()))
 
 
 class SynthesisStageAnnotation(Settings):
@@ -71,9 +126,9 @@ class SynthesisStageAnnotation(Settings):
     label: AnnotationText
     compound_id: AnnotationText
     route_label: AnnotationText | None = None
-    procedure: list[DocxTextLocator] = Field(min_length=1)
-    characterization: list[DocxTextLocator] = Field(default_factory=list)
-    schemes: list[DocxImageLocator] = Field(default_factory=list)
+    procedure: list[DocxTextLocator | PdfTextLocator] = Field(min_length=1)
+    characterization: list[DocxTextLocator | PdfTextLocator] = Field(default_factory=list)
+    schemes: list[DocxImageLocator | PdfImageLocator] = Field(default_factory=list)
     inputs: list[AnnotationText] = Field(default_factory=list)
     outputs: list[AnnotationText] = Field(default_factory=list)
 
@@ -113,12 +168,25 @@ class FileSettings(Settings):
     sheets: dict[str, TableSettings] = Field(default_factory=dict)
     sdf_id_property: str | None = None
     sdf_namespace: str | None = None
+    sdf_record_index_basis: str | None = Field(default=None, min_length=1)
+    document_result_tables: list[DocumentResultTable] = Field(default_factory=list, max_length=30)
     extract_facts: bool = False
+    auto_extract: bool = False
+    auto_compound_namespace: str | None = None
     synthesis: SynthesisSettings | None = None
     synthesis_annotation: SynthesisAnnotation | None = None
 
     @model_validator(mode="after")
     def check_extraction_mode(self):
+        if self.auto_extract and (self.extract_facts or self.synthesis or self.synthesis_annotation):
+            raise ValueError("Automatic extraction cannot override a manual extraction mode")
+        if self.auto_extract and not self.auto_compound_namespace:
+            raise ValueError("Automatic extraction requires the pinned compound namespace")
+        if self.sdf_record_index_basis and (self.sdf_id_property or not self.sdf_namespace):
+            raise ValueError("Sequence IDs require a namespace and exclude a property ID")
+        if self.document_result_tables and (self.extract_facts or self.synthesis
+                                            or self.synthesis_annotation):
+            raise ValueError("Result-table adapters cannot also extract synthesis or LLM facts")
         if sum((self.extract_facts, self.synthesis is not None,
                 self.synthesis_annotation is not None)) > 1:
             raise ValueError("Choose one of generic fact extraction, synthesis markers or annotation")
@@ -131,11 +199,17 @@ class ParseSettings(Settings):
 
     @model_validator(mode="after")
     def check_annotation_files(self):
+        if self.defaults.document_result_tables or any(
+            settings.document_result_tables and not name.lower().endswith(".docx")
+            for name, settings in self.files.items()
+        ):
+            raise ValueError("Document result tables must target a specific DOCX")
         if self.defaults.synthesis_annotation is not None:
-            raise ValueError("Synthesis annotations must be configured for a specific DOCX")
-        if any(settings.synthesis_annotation is not None and not name.lower().endswith(".docx")
+            raise ValueError("Synthesis annotations must be configured for a specific DOCX or PDF")
+        if any(settings.synthesis_annotation is not None
+               and not name.lower().endswith((".docx", ".pdf"))
                for name, settings in self.files.items()):
-            raise ValueError("Synthesis annotations require a DOCX source")
+            raise ValueError("Synthesis annotations require a DOCX or PDF source")
         return self
 
 

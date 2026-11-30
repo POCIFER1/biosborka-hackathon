@@ -19,7 +19,7 @@ from backend.app.sar import assay_context, sar_for_series
 from backend.app.worker import Worker
 
 STAGE = "chemical_analysis"
-IMPLEMENTATION = "chemistry-v3"
+IMPLEMENTATION = "chemistry-v9"
 CONFIRMED = {"CONFIRMED_ALGORITHMIC", "CONFIRMED_EXPERT"}
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,8 @@ def snapshot(db: Session, matched: Job) -> DatasetRevision:
         record_type="diagnostic",
     ).order_by(ExtractedRecord.id))
     manifest = build_manifest(matched, rows, diagnostics)
+    if matched.config.get("interpretation"):
+        manifest["interpretation"] = matched.config["interpretation"]
     input_hash = digest(manifest)
     revision = db.scalar(select(DatasetRevision).filter_by(
         project_id=matched.project_id, input_hash=input_hash,

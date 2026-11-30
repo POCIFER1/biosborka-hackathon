@@ -100,6 +100,29 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class DiscoveryReview(Base):
+    __tablename__ = "discovery_reviews"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "root_run_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(["project_id", "base_run_id"], ["jobs.project_id", "jobs.id"]),
+        ForeignKeyConstraint(["project_id", "next_run_id"], ["jobs.project_id", "jobs.id"]),
+        UniqueConstraint("root_run_id", "version"),
+        UniqueConstraint("next_run_id"),
+        CheckConstraint("version > 0"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    root_run_id: Mapped[UUID] = mapped_column(Uuid)
+    base_run_id: Mapped[UUID] = mapped_column(Uuid)
+    next_run_id: Mapped[UUID] = mapped_column(Uuid)
+    version: Mapped[int] = mapped_column(Integer)
+    reviewer_id: Mapped[str] = mapped_column(String(200))
+    rationale: Mapped[str] = mapped_column(Text)
+    answers: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ExtractedRecord(Base):
     __tablename__ = "extracted_records"
     __table_args__ = (
@@ -287,6 +310,8 @@ class MarkushReview(Base):
     decision: Mapped[str] = mapped_column(String(20))
     reviewer_id: Mapped[str] = mapped_column(String(200))
     rationale: Mapped[str] = mapped_column(Text)
+    formula_members: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    criteria_reviews: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -310,6 +335,19 @@ class PatentDraft(Base):
     dataset_revision_id: Mapped[UUID] = mapped_column(Uuid)
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DraftCheckpoint(Base):
+    __tablename__ = "draft_checkpoints"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "run_id"], ["jobs.project_id", "jobs.id"]),
+    )
+    project_id: Mapped[UUID] = mapped_column(Uuid)
+    run_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    block_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    context_hash: Mapped[str] = mapped_column(String(64))
+    output_hash: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict] = mapped_column(JSON)
 
 
 class PatentAcceptance(Base):

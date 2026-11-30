@@ -6,9 +6,12 @@ from rdkit.Chem import rdRGroupDecomposition
 
 from backend.app.chemical_analysis import build_manifest
 from backend.app.chemical_types import AnalysisSettings, ExpertSeries, Structure
+from backend.app.fragment_scaffold import two_port_scaffold
 from backend.app.match_structures import exact_graph
-from backend.app.rdkit_analysis import RDKitEngine
+from backend.app.rdkit_analysis import RDKitEngine, decompose
 from backend.app.sar import assay_context, sar_for_series
+from backend.app.variable_scaffold import aromatic_atom_scaffold, assemble_observed, read_fragment
+from backend.app.variable_scaffold import with_atom_states
 
 IDS = [UUID(int=i) for i in range(1, 5)]
 MOLECULES = ["c1ccccc1", "Fc1ccccc1", "Clc1ccccc1", "CCO"]
@@ -68,6 +71,185 @@ def test_distinct_cores_reconstruct_the_same_structures_with_different_positions
             assert exact_graph(smiles=Chem.MolToCXSmiles(reconstructed)) == exact_graph(
                 smiles=graphs[row["compound_id"]],
             )
+
+
+def test_aromatic_atom_scaffold_preserves_observed_joint_tuples_and_roundtrips():
+    smiles = ["Fc1cc(Cl)c(Br)cc1", "Fc1nc(Cl)c(Br)cc1", "Fc1cc(Cl)c(Br)nc1"]
+    series = analyze(smiles)["series"][0]
+    scaffold = series["variable_scaffold"]
+    assert scaffold["status"] == "VERIFIED_OBSERVED"
+    assert series["selected_core_id"] == series["cores"][0]["core_id"]
+    positions = scaffold["positions"]
+    assert [site["kind"] for site in positions] == ["ATOM", "ATOM"]
+    for site in positions:
+        assert site["domain"] == {
+            "aromatic_CH": {"atomic_number": 6, "hydrogens": 1,
+                            "formal_charge": 0, "aromatic": True},
+            "aromatic_N": {"atomic_number": 7, "hydrogens": 0,
+                           "formal_charge": 0, "aromatic": True},
+        }
+    core = Chem.MolFromMolBlock(scaffold["core_mol_block"])
+    observed = scaffold["observed_assignments"]
+    assert [sum(value == "aromatic_N" for value in row["values"].values())
+            for row in observed] == [0, 1, 1]
+    for row, source in zip(observed, smiles, strict=True):
+        assert row["roundtrip_verified"]
+        assert row["compound_id"] in map(str, IDS[:3])
+        rebuilt = with_atom_states(core, {
+            site["core_atom_index"]: row["values"][site["label"]] for site in positions
+        })
+        assert exact_graph(smiles=Chem.MolToCXSmiles(rebuilt)) == exact_graph(smiles=source)
+
+
+def test_aromatic_atom_scaffold_flags_competing_symmetric_atom_mappings():
+    series = analyze(["c1ccccc1", "n1ccccc1"])["series"][0]
+    assert series["variable_scaffold"] == {
+        "status": "REVIEW_REQUIRED", "issue": "ATOM_ALIGNMENT_AMBIGUOUS",
+        "compound_id": str(IDS[1]),
+    }
+
+
+def test_variable_scaffold_reassembles_joint_atom_and_r_group_assignments():
+    smiles = ["Fc1cc(Cl)c(Br)cc1C", "Fc1nc(Cl)c(Br)cc1CC", "Fc1cc(Cl)c(Br)cc1CCC"]
+    scaffold = analyze(smiles)["series"][0]["variable_scaffold"]
+    assert scaffold["status"] == "VERIFIED_OBSERVED"
+    assert scaffold["schema_version"] == 2
+    atom, = [site for site in scaffold["positions"] if site["kind"] == "ATOM"]
+    assert any(site["kind"] == "R_GROUP" and len(site["observed_smiles"]) == 3
+               for site in scaffold["positions"])
+    rows = scaffold["observed_assignments"]
+    assert [row["values"][atom["label"]] for row in rows] == [
+        "aromatic_CH", "aromatic_N", "aromatic_CH",
+    ]
+    core = Chem.MolFromMolBlock(scaffold["core_mol_block"])
+    for row, source in zip(rows, smiles, strict=True):
+        assert row["roundtrip_verified"]
+        assert row["decomposed_core_smiles"] and row["query_atom_map"]
+        target = Chem.MolFromMolBlock(row["target_mol_block"], removeHs=False)
+        assert max(row["query_atom_map"]) < target.GetNumAtoms()
+        states = {atom["core_atom_index"]: row["values"][atom["label"]]}
+        assert assemble_observed(core, states, row["groups"]) == exact_graph(smiles=source)
+    unobserved = assemble_observed(core, {atom["core_atom_index"]: "aromatic_N"}, rows[0]["groups"])
+    assert unobserved == exact_graph(smiles="Fc1nc(Cl)c(Br)cc1C")
+    assert all(row["values"] != rows[1]["values"] or row["groups"] != rows[0]["groups"]
+               for row in rows)
+
+
+def test_variable_scaffold_reassembles_oriented_two_point_fragments():
+    sources = [
+        "Fc1ncc(Cl)c(-c2c(Br)cc3c(c2)CCO3)c1",
+        "Fc1ccc(Cl)c(-c2c(Br)cc3c(c2)COC3)c1",
+    ]
+    scaffold = analyze(sources)["series"][0]["variable_scaffold"]
+    assert scaffold["status"] == "VERIFIED_OBSERVED", scaffold
+    ports, = [ports for ports in scaffold["group_ports"].values() if len(ports) == 2]
+    assert ports == sorted(ports, key=lambda label: int(label[1:]))
+    core = Chem.MolFromMolBlock(scaffold["core_mol_block"], sanitize=False)
+    for row, source in zip(scaffold["observed_assignments"], sources, strict=True):
+        states = {site["core_atom_index"]: row["values"][site["label"]]
+                  for site in scaffold["positions"] if site["kind"] == "ATOM"}
+        assert assemble_observed(core, states, row["groups"]) == exact_graph(smiles=source)
+
+    row = scaffold["observed_assignments"][0]
+    states = {site["core_atom_index"]: row["values"][site["label"]]
+              for site in scaffold["positions"] if site["kind"] == "ATOM"}
+    label = "+".join(ports)
+    fragment = Chem.MolFromSmiles(row["groups"][label])
+    left, right = (int(port[1:]) for port in ports)
+    for atom in fragment.GetAtoms():
+        if atom.GetAtomMapNum() in (left, right):
+            atom.SetAtomMapNum(right if atom.GetAtomMapNum() == left else left)
+    tampered = {**row["groups"], label: Chem.MolToSmiles(fragment)}
+    assert assemble_observed(core, states, tampered) != exact_graph(smiles=sources[0])
+
+
+def test_atom_scaffold_preserves_aromatic_ports_in_serialized_core():
+    sources = ["Fc1nc(Cl)c(Cn2cccc2)cc1", "Fc1cc(Cl)c(Cn2c(C)ccc2)cc1"]
+    ids = list(map(str, IDS[:2]))
+    molecules = [Chem.MolFromSmiles(source) for source in sources]
+    query = Chem.MolFromSmarts("Fc1[c,n]c(Cl)c(C[#7])cc1")
+    rows, warnings, unmatched = decompose(query, molecules, ids, AnalysisSettings(), lambda: None)
+    assert not unmatched, warnings
+    assert all(row["has_two_point_fragments"] for row in rows)
+    cores = [read_fragment(row["core"]["smiles"], split=True) for row in rows]
+    decompositions = {
+        item["compound_id"]: (exact_graph(smiles=source), {
+            label: fragment["smiles"] for label, fragment in item["groups"].items()
+        })
+        for item, source in zip(rows, sources, strict=True)
+    }
+    scaffold = aromatic_atom_scaffold(ids, cores, lambda: None, decompositions=decompositions,
+                                     split=True)
+    assert scaffold["status"] == "VERIFIED_OBSERVED", scaffold
+    core = Chem.MolFromMolBlock(scaffold["core_mol_block"], sanitize=False)
+    assert sum(bond.GetBondType() == Chem.BondType.AROMATIC for bond in core.GetBonds()
+               if any(atom.GetAtomicNum() == 0
+                      for atom in (bond.GetBeginAtom(), bond.GetEndAtom()))) == 2
+    for row, source in zip(scaffold["observed_assignments"], sources, strict=True):
+        states = {site["core_atom_index"]: row["values"][site["label"]]
+                  for site in scaffold["positions"] if site["kind"] == "ATOM"}
+        assert assemble_observed(core, states, row["groups"]) == exact_graph(smiles=source)
+
+
+def test_two_port_scaffold_distinguishes_ring_alternatives_and_linker_lengths():
+    cases = [
+        ("LINKER", ["FC1C(Cl)OCC1", "FC1C(Cl)OCCC1"], [[], []]),
+        ("RING", ["FC1C(Cl)OC2(CC2)C1", "FC1C(Cl)OC2(CCC2)C1"], [[3], [4]]),
+    ]
+    for kind, sources, ring_sizes in cases:
+        series = analyze(sources, "[*:1]C(F)C(Cl)[*:2]")["series"][0]
+        scaffold = series["fragment_scaffold"]
+        assert scaffold["status"] == "VERIFIED_OBSERVED"
+        position, = scaffold["positions"]
+        assert position["kind"] == kind
+        assert position["ports"] == ["R1", "R2"]
+        assert len(position["alternatives"]) == 2
+        assert sorted(item["internal_ring_sizes"] for item in position["alternatives"]) == ring_sizes
+        assert all(item["port_bond_types"] == ["SINGLE", "SINGLE"]
+                   for item in position["alternatives"])
+        if kind == "LINKER":
+            assert position["observed_path_atom_counts"] == [3, 4]
+        core = read_fragment(scaffold["mapped_core_smiles"], split=True)
+        for row, source in zip(scaffold["observed_assignments"], sources, strict=True):
+            assert row["roundtrip_verified"]
+            assert assemble_observed(core, {}, row["groups"]) == exact_graph(smiles=source)
+
+
+def test_two_port_scaffold_rejects_swapped_or_incompatible_ports():
+    sources = ["FC1C(Cl)OCC1", "FC1C(Cl)OCCC1"]
+    series = analyze(sources, "[*:1]C(F)C(Cl)[*:2]")["series"][0]
+    rows = series["r_group_matrix"]
+    targets = dict(zip(map(str, IDS[:2]), map(lambda s: exact_graph(smiles=s), sources), strict=True))
+    group = rows[0]["groups"]["R1+R2"]
+    original = group["smiles"]
+    for swap in (True, False):
+        editable = Chem.RWMol(read_fragment(original, split=True))
+        ports = [atom for atom in editable.GetAtoms() if atom.GetAtomicNum() == 0]
+        if swap:
+            for atom in ports:
+                atom.SetAtomMapNum(3 - atom.GetAtomMapNum())
+        else:
+            ports[0].GetBonds()[0].SetBondType(Chem.BondType.DOUBLE)
+        group["smiles"] = Chem.MolToSmiles(editable, allBondsExplicit=True)
+        assert two_port_scaffold(rows, targets, lambda: None) == {
+            "status": "REVIEW_REQUIRED", "issue": "FRAGMENT_ROUNDTRIP_MISMATCH",
+            "compound_id": str(IDS[0]),
+        }
+
+
+def test_two_port_scaffold_routes_heterogeneous_alternatives_to_review():
+    sources = ["FC1C(Cl)OCC1", "FC1C(Cl)OC2(CC2)C1"]
+    series = analyze(sources, "[*:1]C(F)C(Cl)[*:2]")["series"][0]
+    assert series["fragment_scaffold"] == {
+        "status": "REVIEW_REQUIRED", "issue": "MIXED_RING_LINKER_ALTERNATIVES",
+        "label": "R1+R2",
+    }
+
+
+def test_aromatic_atom_scaffold_does_not_merge_changed_topology_or_charged_nitrogen():
+    carbon = "Fc1cc(Cl)c(Br)cc1"
+    for alternative in ("Fc1[nH+]c(Cl)c(Br)cc1", "CCO"):
+        assert "variable_scaffold" not in analyze([carbon, alternative])["series"][0]
 
 
 def test_subseries_candidate_keeps_coverage_limits_and_does_not_replace_baseline():

@@ -15,10 +15,11 @@ from backend.app.markush_engine import RDKitMarkushEngine
 from backend.app.markush_support import evidence_ids
 from backend.app.markush_types import MarkushPort, MarkushSettings
 from backend.app.sar import sar_for_series
+from backend.app.patent_criteria import assess_patent_criteria
 from backend.app.worker import Worker
 
 STAGE = "markush_validation"
-IMPLEMENTATION = "markush-validation-v1"
+IMPLEMENTATION = "markush-validation-v3"
 logger = logging.getLogger(__name__)
 STRUCTURAL_ERRORS = {
     "AMBIGUOUS_CORE_MAPPING", "MULTIPOINT_SUBSTITUENT", "ROUNDTRIP_MISMATCH",
@@ -156,6 +157,7 @@ def validate_variants(
             key: computed[key] for key in ("coverage", "space", "support", "comparison", "rationale")
         } if computed is not None else {"coverage": []}
         reports.append({
+            "patent_criteria": assess_patent_criteria(computed or {}),
             "variant_id": str(variant.id), "level": variant.level,
             "variant_hash": digest(variant.payload), "issues": issues,
             "passed": not any(item["severity"] == "CRITICAL" for item in issues), **comparison,

@@ -8,19 +8,28 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 
 from backend.app.domain import Problem
+from backend.app.markush_types import MarkushModel
 from backend.app.patent_docx import assemble_docx
 from backend.app.patent_export_types import SynthesisExportIssue
-from backend.app.patent_final_checks import disclosure_gaps, validate_draft
+from backend.app.patent_final_checks import disclosure_gaps, document_objects, validate_draft
 from backend.app.patent_generation import build_draft
 from backend.app.parsing_types import Record
 from backend.app.synthesis_completeness import audit_source
 from backend.app.synthesis_routes import stage_dependencies
 from test_patent_draft import fixture_draft
+from test_markush import generate, inputs
 
 
 @pytest.fixture
 def baseline():
     return build_draft(**fixture_draft())
+
+
+def test_missing_disclosure_plan_blocks_export(baseline):
+    from backend.app.draft_checkpoints import disclosure_plan
+    expected = deepcopy(baseline)
+    expected["disclosure_plan"] = disclosure_plan(expected)
+    assert "DISCLOSURE_PLAN_MISMATCH" in {item["code"] for item in validate_draft(baseline, expected)}
 
 
 @pytest.mark.parametrize(("outputs", "starting", "code"), [
@@ -160,6 +169,42 @@ def test_docx_reopens_with_editable_claims_tables_and_formula_figures(language, 
     assert any(p.text == "2. " + edited["claims"][1]["text"] for p in doc.paragraphs)
     assert doc.settings.element.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
                                      "documentProtection") is None
+
+
+def test_typed_aromatic_ports_and_joint_combinations_are_exported_to_docx():
+    data = inputs(["c1ccccc1Cn1cccc1", "c1ccccc1Cn1ccc(C)c1"], "c1ccccc1C[#7]")
+    variant, = generate(data, scaffold_source="fragment_scaffold")["variants"]
+    model = MarkushModel.model_validate(variant["model"])
+    assert {site.bond for site in model.sites.values()} == {"AROMATIC"}
+    kwargs = fixture_draft(model=model, manifest=data[1], approved_coverage=variant["coverage"])
+    draft = build_draft(**kwargs)
+    definition = draft["claims"][0]["definition"]
+    assert definition["group_kinds"] == {"R1+R2": "LINKER"}
+    assert definition["permitted_combinations"] == model.observed_combinations
+    assert validate_draft(draft, build_draft(**kwargs)) == []
+    doc = Document(BytesIO(assemble_docx(draft, "en")))
+    matches = [p.text for p in doc.paragraphs if "R1 (AROMATIC), R2 (AROMATIC)" in p.text]
+    assert len(matches) == 2 and all("linker fragment R1+R2" in p for p in matches)
+    assert all(smiles in matches[1] for smiles in model.group_definitions["R1+R2"])
+    assert [[cell.text for cell in row.cells] for row in doc.tables[0].rows] == [
+        ["R1+R2"], *[[item["R1+R2"]] for item in model.observed_combinations],
+    ]
+    assert len(doc.inline_shapes) == 3
+
+
+def test_document_completeness_keeps_identity_and_diagnoses_missing_and_duplicate_rows(baseline):
+    draft = deepcopy(baseline)
+    examples = next(section["blocks"] for section in draft["sections"]
+                    if section["name"] == "EXAMPLES")
+    table = next(block for block in examples if block["kind"] == "activity_table")
+    observation = table["rows"].pop()
+    compound = next(block for block in examples if block["kind"] == "compound")
+    examples.append(compound)
+    entries = {item["object_id"]: item for item in document_objects(baseline, draft)}
+    assert entries[observation["fact_id"]]["status"] == "DROPPED"
+    assert entries[observation["fact_id"]]["first_stage"] == "patent_draft"
+    assert entries[compound["fact_ids"][0]]["status"] == "DUPLICATED"
+    assert entries["claim-1"]["status"] == "READY_FOR_DOCX"
 
 
 def test_builder_rejects_placeholder_in_non_prose_content(baseline):

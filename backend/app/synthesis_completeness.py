@@ -31,10 +31,13 @@ def completeness_inputs(db, revision):
         SourceFile.project_id == revision.project_id, SourceFile.id.in_(source_versions),
     )):
         config = settings.files.get(source.original_name, settings.defaults)
-        if not source.original_name.lower().endswith(".docx"):
+        if not source.original_name.lower().endswith((".docx", ".pdf", ".txt")):
             continue
-        if config.synthesis is not None or config.synthesis_annotation is not None:
-            files[source.id] = (source_versions[source.id], config)
+        if config.synthesis is not None or config.synthesis_annotation is not None or config.auto_extract:
+            version = {**source_versions[source.id],
+                       "document_suffix": ".pdf" if source.original_name.lower().endswith(".pdf")
+                       else ".txt" if source.original_name.lower().endswith(".txt") else ".docx"}
+            files[source.id] = (version, config)
     if not files:
         return []
 
@@ -52,7 +55,7 @@ def completeness_inputs(db, revision):
     ).where(
         ExtractedRecord.project_id == revision.project_id,
         ExtractedRecord.run_id == parse.id, ExtractedRecord.source_file_id.in_(files),
-        ExtractedRecord.record_type.in_(SOURCE_KINDS | {"synthesis_stage", "diagnostic"}),
+        ExtractedRecord.record_type.in_(SOURCE_KINDS | {"synthesis_stage", "diagnostic", "document_analysis", "table_row"}),
     ).order_by(ExtractedRecord.ordinal))
     for record, locator, decision, review in rows:
         identifier = str(record.id)
@@ -104,6 +107,8 @@ def audit_source(source_id, original, annotations, rows, matches, manifest, payl
             reasons[key].update(annotated.issues)
             continue
         parsed = rows_by_locator[("synthesis_stage", key)]
+        if annotated.raw.get("stage_id"):
+            parsed = [row for row in parsed if row["raw"].get("stage_id") == annotated.raw["stage_id"]]
         entry = {"kind": "stage", "source_file_id": source_id, "source_locator": annotated.locator,
                  "stage_label": annotated.raw["label"]}
         if len(parsed) != 1 or parsed[0]["raw"] != annotated.raw:
@@ -174,7 +179,12 @@ def audit_synthesis(inputs, manifest, payload, compound_ids, storage, checkpoint
     for source, config, rows, matches in inputs:
         checkpoint()
         blob = storage.read(source["storage_key"], source["sha256"], source["size"])
-        original = list(parse_document(blob, ".docx", False, None))
+        original = list(parse_document(blob, source.get("document_suffix", ".docx"), False, None))
+        if config.auto_extract:
+            from backend.app.automatic_document_audit import audit_automatic
+            entries.extend(audit_automatic(source["id"], original, config, rows, matches,
+                                           manifest, payload, compound_ids))
+            continue
         annotation = config.synthesis_annotation
         annotations = (annotated_stages(original, annotation, source["sha256"]) if annotation
                        else synthesis_stages(original, config.synthesis))
@@ -186,7 +196,7 @@ def audit_synthesis(inputs, manifest, payload, compound_ids, storage, checkpoint
 def completeness_issues(entries):
     return [critical("SYNTHESIS_COMPLETENESS_LOSS", entry["first_stage"],
                      REMEDIATION[entry["first_stage"]], **entry)
-            for entry in entries if entry["status"] == "DROPPED"]
+            for entry in entries if entry["status"] in {"DROPPED", "UNRESOLVED"}]
 
 
 def completeness_report(entries):

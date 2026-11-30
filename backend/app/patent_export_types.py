@@ -1,4 +1,5 @@
 from uuid import UUID
+from typing import Literal
 
 from pydantic import Field
 
@@ -7,7 +8,7 @@ from backend.app.markush_types import Label, Reason
 from backend.app.parsing_types import Settings
 
 STAGE = "patent_export"
-IMPLEMENTATION = "patent-export-v5"
+IMPLEMENTATION = "patent-export-v7"
 
 
 class SynthesisExportIssue(Problem):
@@ -19,6 +20,8 @@ class SynthesisExportIssue(Problem):
 class ExportRequest(Settings):
     expected_version: int = Field(ge=1)
     request_revision: UUID | None = None
+    purpose: Literal["STRUCTURAL_DRAFT", "FILING_REVIEW"] = "STRUCTURAL_DRAFT"
+    jurisdiction: Literal["PCT", "EPO", "US"] = "PCT"
 
 
 class ExportAcceptance(Settings):

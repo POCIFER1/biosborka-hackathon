@@ -103,10 +103,18 @@ def table_records(rows, config, location):
             issues.append("UNRESOLVED_COLUMN")
         for column, cell in enumerate(cells):
             cell["header"] = header[column] if column < len(header) else None
-        values = {key: cells[index]["value"]
+        values = {**config.assay, **{key: cells[index]["value"]
                   if index < len(cells) and not cells[index].get("error") else None
-                  for key, index in indices.items()}
+                  for key, index in indices.items()}}
         normalized = {"fields": values}
+        if config.register_samples:
+            # Numeric spreadsheet codes use their stored display format, never float coercion.
+            for logical in ("compound_id", "batch"):
+                value = values.get(logical)
+                if type(value) is int:
+                    number_format = cells[indices[logical]].get("number_format", "")
+                    values[logical] = str(value).zfill(len(number_format) + (value < 0)) \
+                        if re.fullmatch(r"0{2,}", number_format) else str(value)
         if "id" in values:
             value = values["id"]
             identity = identifier(value, config.namespace)
@@ -127,6 +135,12 @@ def table_records(rows, config, location):
             excerpt = "\t".join(str(cell.get("formula") or
                                     ("" if cell["value"] is None else cell["value"]))
                                 for cell in cells)
+        if config.register_samples:
+            yield Record("sample", locator, excerpt, {"cells": cells}, {
+                "identifier": normalized.get("identifier"),
+                "fields": {key: values.get(key) for key in ("id", "compound_id", "batch")},
+            }, tuple(code for code in issues if code in {
+                "FORMULA_CACHE_MISSING", "EXCEL_CELL_ERROR", "UNRESOLVED_COLUMN", "ROW_WIDTH_MISMATCH"}))
         yield Record("table_row", locator, excerpt, {"cells": cells}, normalized, tuple(issues))
     if header is None:
         yield diagnostic("HEADER_NOT_FOUND", {**location, "row": config.header_row})

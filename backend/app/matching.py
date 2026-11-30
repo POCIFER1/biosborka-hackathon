@@ -22,6 +22,7 @@ IMPLEMENTATION = "match-v2"
 class SourceRules(Settings):
     role: Role | None = None
     sheets: dict[str, Role] = Field(default_factory=dict)
+    tables: dict[int, Role] = Field(default_factory=dict)
     compound_namespace: str | None = None
     sdf_series_property: str | None = None
 
@@ -43,6 +44,15 @@ def enqueue_match(db: Session, parse_id: UUID, config: MatchSettings | None) -> 
         raise Problem("INVALID_MATCH_CONFIG", "Invalid matching settings", stage=STAGE) from None
     payload = {"parse_run_id": str(parse_id), "settings": settings.model_dump(mode="json"),
                "rdkit_version": RDKIT_VERSION}
+    automatic = parsed.config.get("automatic") or {}
+    if automatic.get("discovery_run_id"):
+        from backend.app.discovery_lineage import current_interpretation
+        discovery_id = UUID(automatic["discovery_run_id"])
+        if not current_interpretation(db, discovery_id):
+            raise Problem("INTERPRETATION_SUPERSEDED", "Use the latest interpretation plan", 409, stage=STAGE)
+        discovery = db.get(Job, discovery_id)
+        payload["interpretation"] = {"discovery_run_id": str(discovery_id),
+                                     **discovery.result.get("revision", {})}
     key = dict(project_id=parsed.project_id, stage=STAGE, implementation=IMPLEMENTATION,
                input_hash=digest({"parse_run_id": str(parse_id), "input_hash": parsed.input_hash}),
                config_hash=digest(payload))
@@ -74,14 +84,17 @@ def to_entry(record: ExtractedRecord, locator: dict, rules: SourceRules) -> Entr
         graph = exact_graph(mol_block=record.raw_payload.get("mol_block"),
                             smiles=payload.get("canonical_isomeric_smiles"))
         return Entry(ref, code=code, structure=True, graph=graph, series=series)
-    if record.record_type in {"diagnostic", "document_text", "document_image"}:
+    if record.record_type in {"diagnostic", "document_text", "document_image", "document_analysis"}:
+        return None
+    if record.record_type in {"assay", "characterization"} and record.raw_payload.get("candidate_origin"):
         return None
     if record.record_type == "synthesis_stage":
         return Entry(ref, code=code, role="synthesis", issues=tuple(record.issues))
-    if record.record_type != "table_row":
+    if record.record_type not in {"table_row", "sample"}:
         return Entry(ref, issues=("TEXT_RELATION_REQUIRES_REVIEW",))
 
-    role = rules.sheets.get(locator.get("sheet"), rules.role)
+    role = ("sample" if record.record_type == "sample" else rules.tables.get(
+        locator.get("table"), rules.sheets.get(locator.get("sheet"), rules.role)))
     fields = payload.get("fields", {})
     compound_code_value = fields.get("compound_id")
     # Secondary IDs must come from text cells to preserve significant leading zeros.

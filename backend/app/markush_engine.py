@@ -3,9 +3,10 @@ from collections.abc import Callable
 
 from rdkit import Chem, rdBase
 
+from backend.app.fragment_scaffold import describe_bridge
 from backend.app.markush_chemistry import (
     Assembler, EvaluatedScope, assignment_key, attachments, canonical_fragment, canonical_group,
-    evaluate_scope, molecule,
+    evaluate_scope, molecule, model_core,
 )
 from backend.app.markush_support import build_support
 from backend.app.markush_types import (
@@ -13,18 +14,22 @@ from backend.app.markush_types import (
     MarkushModel, MarkushSettings, valid_group_ports,
 )
 from backend.app.match_structures import exact_graph
+from backend.app.chemical_ontology import belongs
 
 
 def checked_rules(
     settings: MarkushSettings, sites: dict[str, AttachmentSite],
-    definitions: dict[str, list[str]], evidence: set[str],
+    definitions: dict[str, list[str]], evidence: set[str], group_ports=None,
 ) -> tuple[list[Exclusion], list[GroupClass], list[dict]]:
     exclusions, classes, issues = [], [], []
     for rule in settings.exclusions:
-        groups = {
-            label: canonical_fragment(fragment, label, sites[label]) if label in sites else None
-            for label, fragment in rule.groups.items()
-        }
+        groups = {}
+        ports_by_group = group_ports or {label: [label] for label in sites}
+        for label, fragment in rule.groups.items():
+            ports = ports_by_group.get(label)
+            groups[label] = canonical_group(
+                fragment, {port: sites[port] for port in ports}, split=group_ports is not None,
+            ) if ports else None
         if None in groups.values() or not set(map(str, rule.approval.evidence_ids)) <= evidence:
             issues.append({"code": "INVALID_EXCLUSION", "sites": sorted(groups)})
         else:
@@ -40,7 +45,9 @@ def checked_rules(
                 if fragment is None:
                     break
                 mol = molecule(fragment)
-                if (mol.GetNumAtoms() != query.GetNumAtoms()
+                if rule.chemical_class and not belongs(fragment, rule.chemical_class, rule.carbon_bounds):
+                    break
+                if not rule.chemical_class and (mol.GetNumAtoms() != query.GetNumAtoms()
                         or not mol.HasSubstructMatch(query, useChirality=True)):
                     break
                 members.add(fragment)
@@ -145,6 +152,21 @@ def summarize_variant(
     }
 
 
+def verified_group_kinds(definitions, group_ports):
+    kinds = {}
+    for label, ports in group_ports.items():
+        if len(ports) != 2 or len(definitions[label]) < 2:
+            continue
+        alternatives = [describe_bridge(smiles, ports) for smiles in definitions[label]]
+        if any(alternative is None for alternative in alternatives):
+            return None
+        observed_kinds = {alternative["kind"] for alternative in alternatives}
+        if len(observed_kinds) != 1:
+            return None
+        kinds[label] = observed_kinds.pop()
+    return kinds
+
+
 class RDKitMarkushEngine:
     version = rdBase.rdkitVersion
 
@@ -153,16 +175,21 @@ class RDKitMarkushEngine:
     ) -> CoverageDecision:
         split = model.group_ports is not None
         budget = max(1, min(limit, MAX_ENUMERATION))
-        if split and (model.level != "A" or not valid_group_ports(model.group_ports, model.sites)
+        if split and ((model.level != "A" and not model.paired_expansion)
+                      or not valid_group_ports(model.group_ports, model.sites)
                       or len(model.observed_combinations) > budget):
             return CoverageDecision("UNKNOWN", [])
-        core = molecule(model.mapped_core_smiles, split=split)
+        if (model.group_kinds is not None
+                and verified_group_kinds(model.group_definitions, model.group_ports)
+                != model.group_kinds):
+            return CoverageDecision("UNKNOWN", [])
+        core = model_core(model)
         target = molecule(compound_graph)
         if core is None or attachments(core, split=split) != model.sites or target is None:
             return CoverageDecision("UNKNOWN", [])
         if any(atom.GetAtomicNum() == 0 for atom in target.GetAtoms()):
             return CoverageDecision("UNKNOWN", [])
-        assembler = Assembler(core, model.source_core_smarts, model.group_ports)
+        assembler = Assembler(core, model.source_core_smarts, model.group_ports, model.atom_positions)
         observed = defaultdict(list)
         for groups in model.observed_combinations:
             graph, _ = assembler.assemble(groups)
@@ -174,20 +201,51 @@ class RDKitMarkushEngine:
 
     def generate(self, series: dict, manifest: dict, settings: MarkushSettings,
                  checkpoint: Callable[[], None]) -> dict:
-        issues = list(series["warnings"])
+        if settings.scaffold_source == "variable_scaffold":
+            from backend.app.variable_markush import generate_variable_markush
+            return generate_variable_markush(series, manifest, settings, checkpoint)
+        if settings.core_candidate_id:
+            candidate = next((row for row in series["cores"]
+                              if row["core_id"] == settings.core_candidate_id), None)
+            if candidate is None:
+                return {"series_name": series["name"], "compound_ids": series["compound_ids"],
+                        "issues": [{"code": "CORE_CANDIDATE_NOT_FOUND"}], "variants": [],
+                        "status": "REVIEW_REQUIRED"}
+            series = {**series, "selected_core_id": candidate["core_id"],
+                      "r_group_matrix": candidate["r_group_matrix"],
+                      "warnings": candidate["warnings"]}
+        use_fragment = settings.scaffold_source == "fragment_scaffold"
+        issues = [] if use_fragment else list(series["warnings"])
         variants = []
         result = {"series_name": series["name"], "compound_ids": series["compound_ids"],
                   "issues": issues, "variants": variants, "status": "REVIEW_REQUIRED"}
-        cores = [core for core in series["cores"]
-                 if core["status"] in {"VERIFIED_DECOMPOSITION", "REVIEW_REQUIRED"}]
-        if "selected_core_id" in series:
-            cores = [core for core in cores if core["core_id"] == series["selected_core_id"]]
-        rows = [row for row in series["r_group_matrix"] if row["roundtrip_verified"]]
-        if len(cores) != 1 or not rows:
-            issues.append({"code": "NO_SUPPORTED_CORE"})
-            return result
+        if use_fragment:
+            fragment = series.get("fragment_scaffold", {})
+            if (fragment.get("status") != "VERIFIED_OBSERVED"
+                    or not fragment.get("source_core_smarts")
+                    or sorted(row["compound_id"] for row in fragment["observed_assignments"])
+                    != sorted(series["compound_ids"])):
+                issues.append({"code": "NO_VERIFIED_FRAGMENT_SCAFFOLD"})
+                return result
+            source_core_smarts = fragment["source_core_smarts"]
+            rows = [
+                {**row, "core": {"smiles": fragment["mapped_core_smiles"]},
+                 "groups": {label: {"smiles": smiles} for label, smiles in row["groups"].items()},
+                 "has_two_point_fragments": True}
+                for row in fragment["observed_assignments"]
+            ]
+        else:
+            cores = [core for core in series["cores"]
+                     if core["status"] in {"VERIFIED_DECOMPOSITION", "REVIEW_REQUIRED"}]
+            if "selected_core_id" in series:
+                cores = [core for core in cores if core["core_id"] == series["selected_core_id"]]
+            rows = [row for row in series["r_group_matrix"] if row["roundtrip_verified"]]
+            if len(cores) != 1 or not rows:
+                issues.append({"code": "NO_SUPPORTED_CORE"})
+                return result
+            source_core_smarts = cores[0]["smarts"]
         split = any(row.get("has_two_point_fragments") for row in rows)
-        if split and (settings.classes or settings.exclusions):
+        if split and (settings.classes or settings.exclusions) and not settings.expand_paired_groups:
             issues.append({"code": "MULTIPOINT_RULES_UNSUPPORTED"})
             return result
 
@@ -207,7 +265,7 @@ class RDKitMarkushEngine:
             if not valid_group_ports(group_ports, sites):
                 issues.append({"code": "INCOMPATIBLE_ATTACHMENT_SITES"})
                 return result
-        assembler = Assembler(core, cores[0]["smarts"], group_ports)
+        assembler = Assembler(core, source_core_smarts, group_ports)
         targets = dict.fromkeys(series["compound_ids"])
         for row in manifest["compounds"]:
             key = row["compound_id"]
@@ -216,7 +274,8 @@ class RDKitMarkushEngine:
                 if mol is not None and all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
                     targets[key] = exact_graph(smiles=row["graph"])
         observed, rejected = verified_combinations(
-            series, targets, assembler, core_smiles, sites, checkpoint,
+            {**series, "r_group_matrix": rows} if use_fragment else series,
+            targets, assembler, core_smiles, sites, checkpoint,
         )
         issues.extend(rejected)
         if not observed:
@@ -234,31 +293,40 @@ class RDKitMarkushEngine:
             return result
         definitions = {label: sorted({groups[label] for groups in assignments})
                        for label in assembler.group_ports}
+        group_kinds = None
+        if use_fragment:
+            group_kinds = verified_group_kinds(definitions, group_ports)
+            declared = {position["label"]: position["kind"] for position in fragment["positions"]
+                        if position["kind"] in {"RING", "LINKER"}}
+            if not group_kinds or group_kinds != declared:
+                issues.append({"code": "INVALID_TYPED_FRAGMENT_DEFINITIONS"})
+                return result
         support = build_support(series, manifest, settings)
         exclusions, classes, rule_issues = checked_rules(
-            settings, sites, definitions, set(support["evidence_ids"]),
+            settings, sites, definitions, set(support["evidence_ids"]), group_ports,
         )
         issues.extend(rule_issues)
         if any(issue["code"] == "INVALID_EXCLUSION" for issue in rule_issues):
             return result
 
         base = MarkushModel(
-            level="A", source_core_smarts=cores[0]["smarts"], mapped_core_smiles=core_smiles,
+            level="A", source_core_smarts=source_core_smarts, mapped_core_smiles=core_smiles,
             sites=sites, group_definitions=definitions, observed_combinations=assignments,
             exclusions=exclusions, classes=[], rule_version=settings.rule_version,
-            group_ports=group_ports,
+            group_ports=group_ports, group_kinds=group_kinds,
         )
         scope = evaluate_scope(base, assembler, observed, settings.enumeration_limit, checkpoint)
         if not scope.graphs:
             issues.append({"code": "EXCLUSIONS_REMOVE_ALL_OBSERVED_COMBINATIONS"})
             return result
         variants.append(summarize_variant(base, scope, targets, support, None))
-        if split:
+        if split and not settings.expand_paired_groups:
             issues.append({"code": "MULTIPOINT_EXPANSION_UNSUPPORTED"})
             result["status"] = "CANDIDATES_READY"
             return result
 
-        recombined = base.model_copy(update={"level": "B"})
+        recombined = base.model_copy(update={"level": "B",
+                                           **({"paired_expansion": True} if split else {})})
         broad = evaluate_scope(recombined, assembler, observed, settings.enumeration_limit, checkpoint)
         if broad.graphs.keys() - scope.graphs.keys():
             variants.append(summarize_variant(recombined, broad, targets, support, scope))
@@ -275,6 +343,7 @@ class RDKitMarkushEngine:
                 expanded[rule.site].update(rule.members)
             generalized = base.model_copy(update={
                 "level": "C", "classes": classes,
+                **({"paired_expansion": True} if split else {}),
                 "group_definitions": {label: sorted(groups) for label, groups in expanded.items()},
             })
             wider = evaluate_scope(generalized, assembler, observed, settings.enumeration_limit,

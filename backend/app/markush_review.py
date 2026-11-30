@@ -15,8 +15,10 @@ from backend.app.db import (
 from backend.app.domain import Problem
 from backend.app.intake import digest, require_project
 from backend.app.markush_types import Label, MarkushModel, Reason
+from backend.app.markush_hierarchy import compare_formulas
 from backend.app.markush_validation import STAGE, generation_run, issue, validation_key
 from backend.app.parsing_types import Settings
+from backend.app.patent_review_types import FormulaCriteriaReview
 
 Decision = Literal["APPROVE", "REJECT", "REQUEST_CHANGES"]
 
@@ -27,6 +29,10 @@ class ReviewInput(Settings):
     validation_id: UUID
     reviewer_id: Label
     rationale: Reason
+    additional_variant_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    formula_uses: dict[UUID, list[Literal["DESCRIPTION", "CLAIMS"]]] = Field(default_factory=dict)
+    formula_rationales: dict[UUID, Reason] = Field(default_factory=dict)
+    formula_criteria: dict[UUID, FormulaCriteriaReview] = Field(default_factory=dict)
 
 
 class ReviewOutput(Settings):
@@ -44,6 +50,19 @@ class ReviewOutput(Settings):
     reviewer_id: str
     rationale: str
     created_at: datetime
+    formula_members: list[dict] | None = None
+    criteria_reviews: dict | None = None
+
+
+class ApprovalSetInput(Settings):
+    variant_ids: list[UUID] = Field(min_length=1, max_length=20)
+    expected_version: int = Field(ge=0)
+    validation_id: UUID
+    reviewer_id: Label
+    rationale: Reason
+    formula_uses: dict[UUID, list[Literal["DESCRIPTION", "CLAIMS"]]] = Field(default_factory=dict)
+    formula_rationales: dict[UUID, Reason] = Field(default_factory=dict)
+    formula_criteria: dict[UUID, FormulaCriteriaReview] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -51,6 +70,7 @@ class ApprovedMarkush:
     approval: ReviewOutput
     model: MarkushModel
     compound_ids: tuple[UUID, ...]
+    members: tuple[dict, ...] = ()
 
 
 def review_history(run: Job):
@@ -73,6 +93,10 @@ def input_revision(db: Session, run: Job) -> DatasetRevision:
 
 def freshness_issues(db: Session, run: Job, revision: DatasetRevision) -> list[dict]:
     issues = []
+    from backend.app.discovery_lineage import matching_interpretation_current
+    matched = db.get(Job, revision.match_run_id)
+    if not matching_interpretation_current(db, matched):
+        issues.append(issue("INTERPRETATION_SUPERSEDED", "Rebuild from current interpretation answers."))
     head = db.get(MarkushSeriesHead, (run.project_id, run.config["rules"]["series_name"]))
     if head is None or head.run_id != run.id:
         issues.append(issue("MARKUSH_RUN_SUPERSEDED", "Validate the active version of this series."))
@@ -167,11 +191,61 @@ def save_review(
     if body.decision == "APPROVE" and not checked["passed"]:
         raise Problem("MARKUSH_APPROVAL_BLOCKED", "Resolve critical validation issues before approval",
                       409, stage=STAGE)
+    selected_ids = {variant.id, *body.additional_variant_ids}
+    if set(body.formula_criteria) - selected_ids or (
+            body.formula_criteria and body.decision != "APPROVE"):
+        raise Problem("INVALID_CRITERIA_SCOPE", "Findings must refer to selected approved formulas",
+                      422, stage=STAGE)
+    for key, review in body.formula_criteria.items():
+        for finding in review.findings:
+            if set(map(str, finding.evidence_ids)) - report.result["evidence"].keys():
+                raise Problem("INVALID_CRITERIA_EVIDENCE", "Use evidence in the pinned revision",
+                              422, stage=STAGE)
+        if "CLAIMS" in body.formula_uses.get(key, ["DESCRIPTION", "CLAIMS"]) \
+                and not review.supports_claims():
+            raise Problem("CLAIM_SUPPORT_UNRESOLVED", "Resolve support or permit Description only",
+                          409, stage=STAGE)
+    members = None
+    if body.additional_variant_ids or body.formula_uses or body.formula_rationales:
+        if (body.decision != "APPROVE" or variant.id in body.additional_variant_ids
+                or len(set(body.additional_variant_ids)) != len(body.additional_variant_ids)):
+            raise Problem("INVALID_FORMULA_SET", "Select distinct formulas for approval", 422, stage=STAGE)
+        selected = [variant, *(variant_for(db, project_id, key)
+                               for key in body.additional_variant_ids)]
+        selected_ids = {item.id for item in selected}
+        if (set(body.formula_uses) - selected_ids or set(body.formula_rationales) - selected_ids):
+            raise Problem("INVALID_FORMULA_SET", "Permissions must refer to selected formulas", 422, stage=STAGE)
+        members = []
+        for item in selected:
+            if item.run_id != run.id:
+                raise Problem("FORMULA_SET_RUN_MISMATCH", "Select formulas from the same family", 422, stage=STAGE)
+            validated = variant_report(report, item, revision)
+            if not validated["passed"]:
+                raise Problem("MARKUSH_APPROVAL_BLOCKED", "Resolve formula validation issues", 409, stage=STAGE)
+            uses = body.formula_uses.get(item.id, ["DESCRIPTION", "CLAIMS"])
+            if "DESCRIPTION" not in uses or len(set(uses)) != len(uses):
+                raise Problem("INVALID_FORMULA_USES", "Every formula must be disclosed in Description",
+                              422, stage=STAGE)
+            members.append({"variant_id": str(item.id), "variant_hash": validated["variant_hash"],
+                            "model": item.payload["model"], "uses": uses,
+                            "rationale": body.formula_rationales.get(item.id, body.rationale)})
+        if not any("CLAIMS" in member["uses"] for member in members):
+            raise Problem("NO_CLAIM_FORMULA", "Approve at least one formula for Claims", 422, stage=STAGE)
+        for index, child in enumerate(members):
+            for parent in members[index + 1:]:
+                relation = compare_formulas(MarkushModel.model_validate(child["model"]),
+                                            MarkushModel.model_validate(parent["model"]))
+                if relation["relation"] in {"UNKNOWN", "EQUIVALENT"}:
+                    raise Problem("FORMULA_SET_RELATION_UNPROVEN", "Resolve unknown or equivalent formulas",
+                                  409, stage=STAGE)
     review = MarkushReview(
         project_id=project_id, run_id=run.id, variant_id=variant.id, validation_id=report.id,
         dataset_revision_id=revision.id, variant_hash=checked["variant_hash"],
         version=version + 1, decision=body.decision, reviewer_id=body.reviewer_id,
         rationale=body.rationale,
+        formula_members=members,
+        criteria_reviews={str(key): value.model_dump(mode="json")
+                          for key, value in body.formula_criteria.items()} or None,
     )
     db.add(review)
     db.flush()
@@ -196,8 +270,16 @@ def require_approved_markush(db: Session, project_id: UUID, approval_id: UUID) -
             or review.variant_hash != checked["variant_hash"]):
         raise Problem("MARKUSH_APPROVAL_INACTIVE", "Select a current approved variant",
                       409, stage=STAGE)
+    for member in review.formula_members or []:
+        item = variant_for(db, project_id, UUID(member["variant_id"]))
+        validated = variant_report(report, item, revision)
+        if (item.run_id != run.id or not validated["passed"]
+                or member["variant_hash"] != validated["variant_hash"]
+                or member["model"] != item.payload["model"]):
+            raise Problem("FORMULA_SET_STALE", "Revalidate and approve the formula set", 409, stage=STAGE)
     return ApprovedMarkush(
         approval=ReviewOutput.model_validate(review),
         model=MarkushModel.model_validate(variant.payload["model"]),
         compound_ids=tuple(UUID(key) for key in report.result["compound_ids"]),
+        members=tuple(review.formula_members or []),
     )

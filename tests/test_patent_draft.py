@@ -95,6 +95,24 @@ def fixture_draft(**options):
     return kwargs | options
 
 
+def test_formula_permission_for_description_does_not_authorize_claims():
+    first = fixture_draft()
+    second = fixture_draft(variant_index=1)
+    members = tuple({"variant_id": str(index), "variant_hash": str(index),
+                     "model": item["model"].model_dump(mode="json"),
+                     "uses": ["DESCRIPTION", "CLAIMS"] if index == 1 else ["DESCRIPTION"]}
+                    for index, item in enumerate((first, second), 1))
+    payload = build_draft(**first, formula_members=members)
+    formulas = [value for value in payload["fact_map"].values() if value["kind"] == "approved_markush"]
+    assert len(formulas) == 2
+    markush_claims = [item for item in payload["claims"] if item["kind"] == "MARKUSH"]
+    assert len(markush_claims) == 1 and not markush_claims[0]["dependency_ids"]
+    for claim in payload["claims"]:
+        assert all("CLAIMS" in payload["fact_map"][key]["permitted_uses"]
+                   for key in claim["fact_ids"]
+                   if payload["fact_map"][key]["kind"] == "approved_markush")
+
+
 def test_draft_uses_one_numbering_map_and_the_approved_formula_across_sections():
     kwargs = fixture_draft()
     draft = build_draft(**kwargs)

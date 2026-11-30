@@ -9,7 +9,7 @@ from backend.app.parsing_types import Settings
 
 STAGE = "patent_draft"
 IMPLEMENTATION = "patent-draft-v1"
-TEMPLATE_VERSION = "patent-sections-v2"
+TEMPLATE_VERSION = "patent-sections-v3"
 Language = Literal["en", "ru"]
 ExternalSection = Literal["TECHNICAL FIELD", "BACKGROUND"]
 FiniteDecimal = Annotated[Decimal, Field(allow_inf_nan=False)]
@@ -109,3 +109,9 @@ class DraftEdit(Settings):
     editor_id: Label
     rationale: Reason
     blocks: dict[Label, ProseEdit] = Field(min_length=1, max_length=20)
+
+
+class BlockRegenerate(Settings):
+    expected_version: int = Field(ge=1)
+    editor_id: Label
+    rationale: Reason

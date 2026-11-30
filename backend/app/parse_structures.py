@@ -56,7 +56,9 @@ def parse_sdf(text: str, config: FileSettings):
             id_value = properties.get(config.sdf_id_property)
             locator["id_property"] = config.sdf_id_property
         else:
-            id_value = None
+            id_value = index if config.sdf_record_index_basis else None
+            if config.sdf_record_index_basis:
+                normalized["identifier_basis"] = config.sdf_record_index_basis
         normalized["identifier"] = identifier(id_value, config.sdf_namespace)
         issues = []
         if not inchi:

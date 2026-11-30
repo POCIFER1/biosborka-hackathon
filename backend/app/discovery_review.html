@@ -1,0 +1,52 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ХимРар — уточнение данных</title>
+<style>
+body{font:16px system-ui;max-width:950px;margin:36px auto;padding:0 20px;color:#16232d;background:#f6f8fa}
+label{display:block;margin:12px 0}input,textarea,select,button{font:inherit;padding:9px;box-sizing:border-box;max-width:100%}
+input,textarea,select{display:block;width:100%;border:1px solid #a8b6c1;border-radius:5px;background:white}
+button{cursor:pointer;background:#174f65;color:white;border:0;border-radius:5px;margin:8px 10px 8px 0}
+button:disabled{opacity:.5}article{background:white;padding:20px;margin:18px 0;border:1px solid #d9e0e5;border-radius:8px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#edf2f5;padding:12px}#message{white-space:pre-wrap}small{color:#475c6c}
+</style>
+<h1>Уточнение загруженных данных</h1><p>Выберите подтверждённые варианты. Ответы создают новую версию обработки.</p>
+<form id="connection">
+<label>API-токен<input id="token" type="password" autocomplete="off" required></label>
+<label>Проект<input id="project" required></label>
+<label>Запуск распознавания<input id="run" required></label>
+<button>Открыть вопросы / обновить</button></form>
+<p id="message" role="status"></p><form id="answers" hidden>
+<label>Проверяющий<input id="reviewer" required></label>
+<label>Основание решения<textarea id="rationale" required></textarea></label>
+<div id="questions"></div><button id="submit">Сохранить ответы и продолжить</button></form>
+<details><summary>История решений</summary><div id="history"></div></details>
+<script>
+'use strict';const $=id=>document.getElementById(id);let state=null,controls=[];
+function text(tag,value,parent){const n=document.createElement(tag);n.textContent=value;parent.append(n);return n;}
+function path(){return '/projects/'+encodeURIComponent($('project').value.trim())+'/discovery-runs/'+encodeURIComponent($('run').value.trim());}
+async function request(url,options={}){const r=await fetch(url,{...options,headers:{'Authorization':'Bearer '+$('token').value,'Content-Type':'application/json'}});const data=await r.json();if(!r.ok)throw new Error(data.detail?.message||JSON.stringify(data.detail));return data;}
+async function load(){
+ state=await request(path()+'/questions');controls=[];$('questions').replaceChildren();$('history').replaceChildren();
+ if(state.current_run_id!==state.run_id){$('run').value=state.current_run_id;return load();}
+ $('message').textContent='Версия ответов: '+state.version+'; обработка: '+state.job_status+'; интерпретация: '+(state.interpretation_status||'ожидается')+'.';
+ $('answers').hidden=state.job_status!=='SUCCEEDED'||!state.current;
+ if(!state.current)$('message').textContent+=' Входные файлы изменились; запустите новое распознавание.';
+ for(const q of state.questions){
+  const article=text('article','',$('questions'));text('h2',q.question,article);text('small',q.source+' · '+JSON.stringify(q.locator),article);if(q.excerpt)text('pre',q.excerpt,article);
+  const old=state.answers[q.id];if(!q.options.length){text('p',q.blocking?'Требуется исправление или дополнение исходных данных.':'Требуется отдельная проверка фактов.',article);continue;}
+  const select=document.createElement('select');select.add(new Option('Выберите ответ',''));for(const o of q.options)select.add(new Option(o.label,o.id));select.value=old?.option_id||'';article.append(select);
+  const citation=document.createElement('select');citation.add(new Option('Фрагмент источника (для единиц обязателен)',''));for(const c of state.contexts)citation.add(new Option(c.source+' · '+JSON.stringify(c.locator)+' · '+c.excerpt.slice(0,150),c.id));citation.value=old?.citation?.context_id||'';article.append(citation);
+  const excerpt=text('pre','',article),quote=document.createElement('textarea');quote.placeholder='Точная цитата из выбранного фрагмента';quote.value=old?.citation?.quote||'';article.append(quote);
+  function showContext(){excerpt.textContent=state.contexts.find(c=>c.id===citation.value)?.excerpt||'';}citation.onchange=showContext;showContext();controls.push({q,select,citation,quote});
+ }
+ for(const row of state.history)text('p','Версия '+row.version+' · '+row.reviewer_id+' · '+row.rationale,$('history'));$('submit').disabled=!controls.length;
+}
+$('connection').onsubmit=async e=>{e.preventDefault();try{await load();}catch(error){$('message').textContent=error.message;}};
+$('answers').onsubmit=async e=>{
+ e.preventDefault();$('submit').disabled=true;try{
+  const answers=controls.filter(c=>c.select.value).map(c=>({question_id:c.q.id,option_id:c.select.value,...(c.citation.value?{citation:{context_id:c.citation.value,quote:c.quote.value}}:{})})).filter(a=>{const old=state.answers[a.question_id];return !old||old.option_id!==a.option_id||JSON.stringify(old.citation||null)!==JSON.stringify(a.citation||null);});
+  if(!answers.length)throw new Error('Выберите новый ответ или измените прежний.');
+  const result=await request(path()+'/answers',{method:'POST',body:JSON.stringify({expected_version:state.version,reviewer_id:$('reviewer').value,rationale:$('rationale').value,answers})});$('run').value=result.run_id;await load();$('message').textContent+=' Ответы сохранены. Обновите после завершения worker.';
+ }catch(error){$('message').textContent=error.message;}finally{$('submit').disabled=false;}
+};
+</script></html>

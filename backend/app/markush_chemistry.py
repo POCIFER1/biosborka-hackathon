@@ -8,6 +8,7 @@ from rdkit import Chem, rdBase
 
 from backend.app.markush_types import Assignment, AttachmentSite, CoverageDecision, MarkushModel
 from backend.app.match_structures import exact_graph
+from backend.app.variable_scaffold import with_atom_states
 
 BONDS = {"SINGLE", "DOUBLE", "TRIPLE"}
 MAPPING_LIMIT = 256
@@ -86,8 +87,10 @@ def stereo_counts(mol) -> tuple[int, int]:
 
 
 class Assembler:
-    def __init__(self, core, smarts: str, group_ports: dict[str, list[str]] | None = None):
+    def __init__(self, core, smarts: str, group_ports: dict[str, list[str]] | None = None,
+                 atom_positions: dict[str, int] | None = None):
         self.core = core
+        self.atom_positions = atom_positions or {}
         self.split = group_ports is not None
         self.core_sites = attachments(core, split=self.split) or {}
         self.group_ports = (group_ports if group_ports is not None
@@ -100,13 +103,19 @@ class Assembler:
         ] if self.query is not None else []
 
     def assemble(self, groups: Assignment) -> tuple[str | None, str | None]:
-        if groups.keys() != self.group_ports.keys():
+        if groups.keys() != self.group_ports.keys() | self.atom_positions.keys():
             return None, "INVALID_ASSEMBLY"
-        pieces = Chem.Mol(self.core)
+        pieces = with_atom_states(self.core, {
+            index: groups[label] for label, index in self.atom_positions.items()
+        }, split=self.split)
+        if pieces is None:
+            return None, "INVALID_ATOM_COMBINATION"
         for atom in pieces.GetAtoms():
             if atom.GetAtomicNum():
                 atom.SetBoolProp(CORE_ATOM, True)
         for label, smiles in groups.items():
+            if label in self.atom_positions:
+                continue
             fragment = molecule(smiles, split=self.split)
             sites = attachments(fragment, split=self.split) if fragment is not None else None
             if (not sites or sites.keys() != set(self.group_ports[label])
@@ -160,6 +169,30 @@ class Assembler:
                     and all(match[i] == attached.get(label) for i, label in self.query_labels)):
                 return None
         return "CORE_MAPPING_LIMIT" if len(matches) == MAPPING_LIMIT else "CORE_QUERY_MISMATCH"
+
+
+def model_core(model):
+    if model.atom_positions:
+        try:
+            mol = Chem.MolFromMolBlock(model.core_mol_block, removeHs=False,
+                                      sanitize=model.group_ports is None)
+            if mol is None or any(index >= mol.GetNumAtoms()
+                                  for index in model.atom_positions.values()):
+                return None
+            if model.group_ports is not None:
+                mol.UpdatePropertyCache(strict=False)
+                Chem.GetSymmSSSR(mol)
+            from backend.app.variable_scaffold import atom_state
+            if any(atom_state(mol.GetAtomWithIdx(index)) != "aromatic_CH"
+                   for index in model.atom_positions.values()):
+                return None
+            if Chem.MolToSmiles(mol, allBondsExplicit=model.group_ports is not None) \
+                    != model.mapped_core_smiles:
+                return None
+            return mol
+        except (ValueError, RuntimeError):
+            return None
+    return molecule(model.mapped_core_smiles, split=model.group_ports is not None)
 
 
 @dataclass

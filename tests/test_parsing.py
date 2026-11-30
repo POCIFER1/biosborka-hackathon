@@ -196,6 +196,49 @@ def test_docx_keeps_every_embedded_image_occurrence():
             assert archive.read(image.raw["package_path"]) == png
 
 
+def test_pdf_keeps_image_occurrences_through_reused_forms_and_scan_pages():
+    writer = PdfWriter()
+    page = writer.add_blank_page(200, 200)
+    name = NameObject
+    image = DecodedStreamObject()
+    image.update({
+        name("/Type"): name("/XObject"), name("/Subtype"): name("/Image"),
+    })
+    image.set_data(b"\x80")
+    image_ref = writer._add_object(image)
+    form = DecodedStreamObject()
+    form.update({
+        name("/Type"): name("/XObject"), name("/Subtype"): name("/Form"),
+        name("/Resources"): DictionaryObject({
+            name("/XObject"): DictionaryObject({name("/Im"): image_ref}),
+        }),
+    })
+    form.set_data(b"/Im Do")
+    page[name("/Resources")] = DictionaryObject({
+        name("/XObject"): DictionaryObject({name("/Fm"): writer._add_object(form)}),
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(b"/Fm Do /Fm Do /Missing Do BI /W 1 /H 1 /BPC 8 /CS /G ID \x80 EI")
+    page[name("/Contents")] = writer._add_object(stream)
+    pdf = io.BytesIO()
+    writer.write(pdf)
+
+    records = parse(pdf.getvalue(), "routes.pdf")
+    images = [record for record in records if record.kind == "document_image"]
+    assert [record.locator for record in images] == [
+        {"page": 1, "image": 1, "operators": [1, 1]},
+        {"page": 1, "image": 2, "operators": [2, 1]},
+        {"page": 1, "image": 3, "operators": [4]},
+    ]
+    assert images[0].raw == images[1].raw
+    assert images[0].raw["object_number"] == image_ref.idnum
+    assert images[0].raw["sha256"] == sha256(b"\x80").hexdigest()
+    assert images[2].raw["storage"] == "inline"
+    assert any(record.issues == ("PDF_NO_TEXT_LAYER",) for record in records)
+    assert any(record.issues == ("PDF_IMAGE_XOBJECT_UNREADABLE",)
+               and record.locator == {"page": 1, "operators": [3]} for record in records)
+
+
 def test_docx_synthesis_preserves_unscoped_stages_and_reports_missing_markers():
     document = Document()
     document.add_paragraph("Work item: final cleanup")

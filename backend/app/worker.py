@@ -112,6 +112,7 @@ class Worker:
 
 def main() -> None:
     from backend.app.chemical_analysis import AnalysisWorker
+    from backend.app.discovery_jobs import DiscoveryWorker
     from backend.app.knowledge import ContextWorker
     from backend.app.local_llm import configured_embeddings, configured_extractor
     from backend.app.markush import MarkushWorker
@@ -127,6 +128,7 @@ def main() -> None:
     extractor = configured_extractor()
     workers = (
         Worker(sessions, storage),
+        DiscoveryWorker(sessions, storage, llm=extractor),
         ParseWorker(sessions, storage, llm=extractor),
         MatchWorker(sessions, storage),
         AnalysisWorker(sessions, storage),

@@ -13,6 +13,7 @@ from lxml.etree import XMLSyntaxError
 from pydantic import Field, ValidationError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
+from pypdf.generic import ContentStream, StreamObject
 
 from backend.app.llm import LLMPort
 from backend.app.parsing_types import Record, Settings, diagnostic
@@ -67,6 +68,79 @@ def docx_images(element, location, part, assets):
         yield locator, Record("document_image", locator, "", asset)
 
 
+PDF_CONTENT_ERRORS = (PyPdfError, ValueError, KeyError, TypeError, NotImplementedError,
+                      AttributeError, RecursionError)
+
+
+def pdf_image_operators(stream, resources, reader, prefix=(), ancestors=()):
+    if stream is None:
+        return
+    if id(stream) in ancestors or len(ancestors) >= 32:
+        yield prefix, "PDF_IMAGE_FORM_RECURSION", None
+        return
+    try:
+        operations = ContentStream(stream, reader).operations
+    except PDF_CONTENT_ERRORS:
+        yield prefix, "PDF_IMAGE_CONTENT_UNREADABLE", None
+        return
+
+    xobjects = resources.get("/XObject", {})
+    if hasattr(xobjects, "get_object"):
+        xobjects = xobjects.get_object()
+    for index, (operands, operator) in enumerate(operations, 1):
+        path = (*prefix, index)
+        try:
+            if operator == b"INLINE IMAGE":
+                yield path, None, {"storage": "inline", "data": operands["data"]}
+            elif operator == b"Do":
+                name = operands[0]
+                target = xobjects[name]
+                if not isinstance(target, StreamObject):
+                    raise ValueError("Invalid XObject stream")
+                if target.get("/Subtype") == "/Image":
+                    reference = target.indirect_reference
+                    yield path, None, {
+                        "storage": "xobject", "resource_name": str(name),
+                        "object_number": reference.idnum if reference else None,
+                        "object_generation": reference.generation if reference else None,
+                        "data": target.get_data(),
+                    }
+                elif target.get("/Subtype") == "/Form":
+                    form_resources = target["/Resources"] if "/Resources" in target else resources
+                    yield from pdf_image_operators(target, form_resources, reader, path,
+                                                   (*ancestors, id(stream)))
+        except (*PDF_CONTENT_ERRORS, IndexError):
+            yield path, "PDF_IMAGE_XOBJECT_UNREADABLE", None
+
+
+def pdf_images(page, reader, location):
+    try:
+        content = page.get_contents()
+        resources = page["/Resources"] if "/Resources" in page else {}
+        index = 0
+        for path, issue, asset in pdf_image_operators(content, resources, reader):
+            locator = {**location, "operators": list(path)}
+            if issue:
+                yield locator, diagnostic(issue, locator)
+                continue
+            index += 1
+            locator["image"] = index
+            asset["sha256"] = sha256(asset.pop("data")).hexdigest()
+            if asset["storage"] == "xobject" and asset["object_number"] is not None:
+                try:
+                    decoded = next(image.data for image in page.images
+                                   if image.indirect_reference is not None
+                                   and image.indirect_reference.idnum == asset["object_number"]
+                                   and image.indirect_reference.generation
+                                   == asset["object_generation"])
+                    asset["export_sha256"] = sha256(decoded).hexdigest()
+                except (StopIteration, *PDF_CONTENT_ERRORS, OSError):
+                    pass
+            yield locator, Record("document_image", locator, "", asset)
+    except PDF_CONTENT_ERRORS:
+        yield location, diagnostic("PDF_IMAGE_CONTENT_UNREADABLE", location)
+
+
 def document_blocks(blob: bytes, suffix: str, *, include_images: bool = False):
     if suffix == ".txt":
         offset = 0
@@ -80,13 +154,15 @@ def document_blocks(blob: bytes, suffix: str, *, include_images: bool = False):
             location = {"page": index}
             try:
                 text = page.extract_text()
-            except (PyPdfError, ValueError, KeyError, TypeError, NotImplementedError):
+            except PDF_CONTENT_ERRORS:
                 yield location, diagnostic("PDF_PAGE_UNREADABLE", location)
-                continue
-            if not text.strip():
-                yield location, diagnostic("PDF_NO_TEXT_LAYER", location)
             else:
-                yield {**location, "start": 0, "end": len(text)}, text
+                if not text.strip():
+                    yield location, diagnostic("PDF_NO_TEXT_LAYER", location)
+                else:
+                    yield {**location, "start": 0, "end": len(text)}, text
+            if include_images:
+                yield from pdf_images(page, reader, location)
     else:
         document = Document(io.BytesIO(blob))
         paragraph = table = 0
@@ -128,11 +204,11 @@ def validate_field(text: str, item: QuotedField) -> None:
         raise ValueError("Unverified quote")
 
 
-def candidates(text: str, locator: dict, llm: LLMPort):
+def candidates(text: str, locator: dict, llm: LLMPort, *, prompt_version=PROMPT_VERSION):
     for _ in range(2):
         try:
             response = llm.extract(text=text, schema=Extraction.model_json_schema(),
-                                   prompt_version=PROMPT_VERSION)
+                                   prompt_version=prompt_version)
             extraction = Extraction.model_validate_json(response)
             for fact in extraction.facts:
                 fields = [item for item in fact.fields.values() if item is not None]
@@ -146,7 +222,7 @@ def candidates(text: str, locator: dict, llm: LLMPort):
             yield Record(
                 fact.kind, locator, text,
                 {"fields": fact.model_dump()["fields"], "provider_version": llm.version,
-                 "prompt_version": PROMPT_VERSION},
+                 "prompt_version": prompt_version},
                 {"fields": {key: item.value if item else None for key, item in fact.fields.items()}},
             )
         return

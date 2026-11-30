@@ -27,6 +27,11 @@ CAPTIONS = {
            "stereo": "Retain the stereochemistry of the core and substituents. Combinations "
                      "with unassigned stereochemistry are limited to observed structures.",
            "site": "{site} is connected by a {bond} bond and is selected from {members}.",
+           "paired": "The {kind} fragment {site} attaches at {ports}, in that order, "
+                     "and is selected from {members}.",
+           "paired_table": "The {kind} fragment {site} attaches at {ports}, in that order. "
+                           "Its observed alternatives are listed in the table below.",
+           "ring": "ring", "linker": "linker", "paired_group": "two-port",
            "permitted": "Joint combinations", "excluded": "Excluded combinations",
            "stereo_reference": "Observed combinations for the stereochemical rule",
            "bio": "Biological evaluation", "result": "Experimental results"},
@@ -43,6 +48,11 @@ CAPTIONS = {
            "stereo": "Стереохимия ядра и заместителей сохраняется. Сочетания с неопределённой "
                      "стереохимией ограничены наблюдавшимися структурами.",
            "site": "Заместитель {site} присоединён связью типа {bond} и выбран из {members}.",
+           "paired": "Фрагмент {site} ({kind}) присоединён к портам {ports} в указанном порядке "
+                     "и выбран из {members}.",
+           "paired_table": "Фрагмент {site} ({kind}) присоединён к портам {ports} в указанном "
+                           "порядке. Наблюдавшиеся альтернативы приведены в таблице ниже.",
+           "ring": "кольцевой", "linker": "линкер", "paired_group": "двухточечный",
            "permitted": "Совместные сочетания", "excluded": "Исключённые сочетания",
            "stereo_reference": "Наблюдавшиеся сочетания для правила стереохимии",
            "bio": "Биологическая оценка", "result": "Экспериментальные результаты"},
@@ -56,7 +66,10 @@ def selected_synthesis(manifest: dict, compound_ids: set[str]) -> list[dict]:
     def source_order(link: dict):
         stage = link.get("synthesis_stage")
         if stage:
-            position = stage.get("source_order") or stage["heading"]["locator"]["paragraph"]
+            position = stage.get("source_order")
+            if position is None:
+                locator = stage["heading"]["locator"]
+                position = locator.get("paragraph", locator.get("page", locator.get("line", 0)))
             return (1, link["source_file_id"], position)
         return (0, link["record_id"], 0)
 
@@ -65,18 +78,42 @@ def selected_synthesis(manifest: dict, compound_ids: set[str]) -> list[dict]:
                    and link["target_id"] in compound_ids), key=source_order)
 
 
-def depict(smiles: str) -> str:
+def depict(smiles: str, *, split: bool = False, mol_block=None, atom_labels=None) -> str:
     with rdBase.BlockLogs():
-        mol = Chem.MolFromSmiles(smiles)
+        mol = (Chem.MolFromMolBlock(mol_block, sanitize=not split, removeHs=False) if mol_block
+               else Chem.MolFromSmiles(smiles, sanitize=not split))
     if mol is None or not mol.GetNumAtoms():
         raise Problem("DRAFT_INVALID_STRUCTURE", "Cannot depict the pinned structure", 409,
                       stage=STAGE)
-    rdDepictor.Compute2DCoords(mol, canonOrient=True, forceRDKit=True)
     drawer = rdMolDraw2D.MolDraw2DCairo(380, 260)
-    drawer.drawOptions().useBWAtomPalette()
-    drawer.DrawMolecule(mol)
+    options = drawer.drawOptions()
+    options.useBWAtomPalette()
+    for label, index in (atom_labels or {}).items():
+        options.atomLabels[index] = label
+    try:
+        with rdBase.BlockLogs():
+            if split:
+                mol.UpdatePropertyCache(strict=False)
+                Chem.GetSymmSSSR(mol)
+            rdDepictor.Compute2DCoords(mol, canonOrient=True, forceRDKit=True)
+            if split:
+                mol = rdMolDraw2D.PrepareMolForDrawing(mol, kekulize=False)
+                options.prepareMolsBeforeDrawing = False
+                for atom in mol.GetAtoms():
+                    if atom.GetAtomicNum() == 0:
+                        options.atomLabels[atom.GetIdx()] = f"R{atom.GetAtomMapNum()}"
+            drawer.DrawMolecule(mol)
+    except (ValueError, RuntimeError) as exc:
+        raise Problem("DRAFT_INVALID_STRUCTURE", "Cannot depict the pinned structure", 409,
+                      stage=STAGE) from exc
     drawer.FinishDrawing()
     return b64encode(drawer.GetDrawingText()).decode("ascii")
+
+
+def formula_picture(model, drawing):
+    kwargs = ({"mol_block": model.core_mol_block, "atom_labels": model.atom_positions}
+              if model.atom_positions else {})
+    return drawing(model.mapped_core_smiles, split=model.group_ports is not None, **kwargs)
 
 
 def block(key: str, kind: str, refs: list[str], **content) -> dict:
@@ -92,6 +129,7 @@ def formula_definition(model: MarkushModel, captions: dict) -> dict:
         "caption": captions["formula"], "core_smarts": model.source_core_smarts,
         "core_smiles": model.mapped_core_smiles, "sites": model.model_dump(mode="json")["sites"],
         "groups": model.group_definitions,
+        **({"atom_positions": model.atom_positions} if model.atom_positions else {}),
         "classes": [{"name": item.name, "site": item.site, "smarts": item.smarts,
                      "members": item.members} for item in model.classes],
         "permitted_combinations": model.observed_combinations if model.level == "A" else None,
@@ -99,16 +137,37 @@ def formula_definition(model: MarkushModel, captions: dict) -> dict:
         "combination_rule": captions["observed" if model.level == "A" else "combined"],
         "stereo_policy": model.stereo_policy, "stereo_description": captions["stereo"],
         "stereo_reference_combinations": model.observed_combinations,
+        **({"group_ports": model.group_ports, "group_kinds": model.group_kinds}
+           if model.group_kinds is not None else {}),
     }
 
 
-def definition_text(definition: dict, captions: dict) -> str:
+def definition_text(definition: dict, captions: dict, *, list_permitted: bool = True) -> str:
     lines = [f"{definition['caption']} ({definition['core_smiles']})."]
-    lines.extend(captions["site"].format(site=site, bond=data["bond"],
-                                         members=", ".join(definition["groups"][site]))
-                 for site, data in definition["sites"].items())
+    for label in definition.get("atom_positions", {}):
+        members = definition["groups"][label]
+        values = ", ".join({"aromatic_CH": "aromatic CH", "aromatic_N": "aromatic N"}[item]
+                           for item in members)
+        lines.append(f"{label}: {values}.")
+    group_ports = definition.get("group_ports")
+    group_order = group_ports if group_ports is not None else definition["sites"]
+    for group in group_order:
+        members = definition["groups"][group]
+        ports = group_ports[group] if group_ports is not None else [group]
+        if len(ports) == 1:
+            lines.append(captions["site"].format(site=group, bond=definition["sites"][group]["bond"],
+                                                 members=", ".join(members)))
+        else:
+            kind = definition["group_kinds"].get(group)
+            lines.append(captions["paired" if list_permitted else "paired_table"].format(
+                site=group, kind=captions[kind.lower() if kind else "paired_group"],
+                ports=", ".join(f"{port} ({definition['sites'][port]['bond']})" for port in ports),
+                members=", ".join(members),
+            ))
     lines.append(definition["combination_rule"])
     for field, label in (("permitted_combinations", "permitted"), ("exclusions", "excluded")):
+        if field == "permitted_combinations" and not list_permitted:
+            continue
         if combinations := definition[field]:
             lines.append(f"{captions[label]} ({format_combinations(combinations)}).")
     lines.append(definition["stereo_description"])
@@ -124,7 +183,7 @@ def format_combinations(combinations: list[dict]) -> str:
 
 
 def require_formula_depiction(model: MarkushModel) -> None:
-    if model.group_ports is not None:
+    if model.group_ports is not None and model.group_kinds is None:
         raise Problem("DRAFT_MULTIPOINT_DEPICTION_UNSUPPORTED",
                       "Two-point formulas require a verified structural depiction for DOCX.",
                       409, stage=STAGE)
@@ -134,6 +193,7 @@ def build_draft(
     model: MarkushModel, approved_ids: tuple[str, ...], approval_id: str,
     manifest: dict, approved_coverage: list[dict], sources: dict, synthesis_records: dict,
     settings: DraftRequest, contexts: dict[str, ContextBundle], checkpoint: Callable[[], None],
+    formula_members: tuple[dict, ...] = (), artifact_cache=None,
 ) -> dict:
     require_formula_depiction(model)
     captions = CAPTIONS[settings.language]
@@ -161,6 +221,10 @@ def build_draft(
     structure_refs = evidence_ids([ref for key in ordered for ref in structures[key]["sources"]])
     rule_refs = [str(key) for rule in [*model.classes, *model.exclusions]
                  for key in rule.approval.evidence_ids]
+    for member in formula_members:
+        member_model = MarkushModel.model_validate(member["model"])
+        rule_refs.extend(str(key) for rule in [*member_model.classes, *member_model.exclusions]
+                         for key in rule.approval.evidence_ids)
     formula_key = fact("formula", "approved_markush", sorted(set(structure_refs + rule_refs)),
                        approval_id=approval_id, model=model.model_dump(mode="json", exclude_none=True))
     definition = formula_definition(model, captions)
@@ -169,9 +233,18 @@ def build_draft(
                "fact_ids": [formula_key], "text": f"{captions['markush']}\n{formula_text}",
                "definition": definition}]
     summary = [prose("summary-intro", [formula_key], captions["summary"])]
+    def drawing(smiles, split=False, **kwargs):
+        if artifact_cache is None:
+            return depict(smiles, split=split, **kwargs)
+        from backend.app.intake import digest
+        context = {"smiles": smiles, "split": split, **kwargs}
+        key = "image:" + digest(context)
+        return artifact_cache(key, {**context, "rdkit": rdBase.rdkitVersion},
+                              lambda: {"png": depict(smiles, split=split, **kwargs)})["png"]
+
     detail = [prose("description-intro", [formula_key], captions["description"]),
               block("formula-definition", "formula", [formula_key], definition=definition,
-                    text=formula_text, image_png=depict(model.mapped_core_smiles))]
+                    text=formula_text, image_png=formula_picture(model, drawing))]
 
     profiles = {(p.assay_id, p.endpoint, p.unit): p for p in settings.activity_profiles}
     synthesis = defaultdict(list)
@@ -194,7 +267,7 @@ def build_draft(
         compound_refs.append(ref)
         examples.append(block(f"example:{key}", "compound", [ref, *synthesis[key]],
                               compound_id=key, patent_number=number, smiles=smiles,
-                              caption=f"{captions['compound']} {number}", image_png=depict(smiles),
+                              caption=f"{captions['compound']} {number}", image_png=drawing(smiles),
                               records=[facts[item]["fields"] for item in synthesis[key]]))
         claims.append({"id": f"claim-{number + 1}", "number": number + 1, "kind": "SPECIES",
                        "dependency_ids": ["claim-1"], "fact_ids": [formula_key, ref],
@@ -278,12 +351,16 @@ def build_draft(
                                                  *(item["fact_id"] for item in biological)],
                   text=abstract),
         ]})
-    return {"numbering_order": ("configured_order" if settings.compound_order
+    payload = {"numbering_order": ("configured_order" if settings.compound_order
                                 else "compound_id_ascending"), "numbering_map": numbers,
             **({"document_title": settings.title} if settings.title else {}),
             **({"drafting_references": drafting_references} if drafting_references else {}),
             "sections": sections, "claims": claims, "fact_map": facts,
             "evidence": {key: sources[key] for key in sorted(used_evidence)}, "issues": issues}
+    if formula_members:
+        from backend.app.patent_formula_set import apply_formula_set
+        apply_formula_set(payload, formula_members, settings.language, drawing)
+    return payload
 
 
 def unique_assays(evaluations: list[dict]) -> list[dict]:

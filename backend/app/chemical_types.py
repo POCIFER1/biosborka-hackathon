@@ -17,6 +17,7 @@ class ExpertSeries(Settings):
 
 
 class AnalysisSettings(Settings):
+    unified_series_name: str | None = Field(default=None, min_length=1, max_length=200)
     similarity: float = Field(default=0.65, gt=0, le=1)
     fingerprint_radius: int = Field(default=2, ge=1, le=6)
     fingerprint_bits: int = Field(default=2048, ge=128, le=8192)
