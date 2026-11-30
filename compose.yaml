@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:17.10
+    ports:
+      - "127.0.0.1:55432:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chimrar}
+      POSTGRES_USER: ${POSTGRES_USER:-chimrar}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+volumes:
+  postgres-data:

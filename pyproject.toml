@@ -1,0 +1,39 @@
+[project]
+name = "chimrar-backend"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic==1.15.2",
+    "fastapi==0.115.12",
+    "defusedxml==0.7.1",
+    "openpyxl==3.1.5",
+    "Pint==0.25.2",
+    "python-docx==1.2.0",
+    "rdkit==2025.9.6",
+    "psycopg[binary]==3.2.6",
+    "pydantic==2.14.4",
+    "pypdf==6.13.3",
+    "python-multipart==0.0.22",
+    "SQLAlchemy==2.0.40",
+    "uvicorn==0.34.2",
+]
+
+[project.optional-dependencies]
+test = ["httpx==0.28.1", "pytest==8.3.5", "ruff==0.11.6"]
+
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"backend.app" = ["discovery_review.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
