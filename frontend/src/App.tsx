@@ -1,108 +1,32 @@
-import { useRef, useState } from 'react'
-import { ArrowRight, CheckCircle, FolderOpen, ListChecks, FileText, UploadCloud, Trash2, Plus } from 'lucide-react'
+import { useRef, useState, type Dispatch, type SetStateAction, type ReactNode } from 'react'
+import {
+  ArrowRight,
+  CheckCircle2,
+  FileText,
+  FolderOpen,
+  ListChecks,
+  PenSquare,
+  Play,
+  Upload,
+  Trash2,
+  Plus,
+  History,
+  Scale,
+  Hexagon,
+} from 'lucide-react'
 import AppHeader from './components/AppHeader'
 import Sidebar, { pageTitle } from './components/Sidebar'
-import ProjectWave from './components/ProjectWave'
-import { demoIssues, roleContent } from './data/demo'
+import HeroPattern from './components/HeroPattern'
+import { changeHistory, demoIssues, roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
 import './App.css'
 
-export default function App() {
-  const [role, setRole] = useState<Role>('chemist')
-  const [page, setPage] = useState<Page>('overview')
-  const [reviewed, setReviewed] = useState<string[]>([])
-  const [files, setFiles] = useState<File[]>([])
-  const content = roleContent[role]
-  const issues = demoIssues.filter(issue => issue.role === role)
-  const open = issues.filter(issue => !reviewed.includes(issue.id))
-  const progress = issues.length ? Math.round((issues.length - open.length) / issues.length * 100) : 0
-
-  function switchRole(next: Role) {
-    setRole(next)
-    setPage('overview')
-  }
-  function toggleIssue(id: string) {
-    setReviewed(previous => previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id])
-  }
-
-  return (
-    <div className="patent-app" data-role={role}>
-      <AppHeader role={role} onRoleChange={switchRole} onHome={() => setPage('overview')} />
-      <div className="workspace">
-        <Sidebar role={role} page={page} count={open.length} onNavigate={setPage} />
-        <main className="main-content">
-          {page === 'overview' ? <>
-            <section className="project-hero">
-              <ProjectWave role={role} />
-              <div className="hero-content">
-                <span className="eyebrow">ПРОЕКТ 01</span>
-                <h1>{content.heading}</h1>
-                <p>{role === 'chemist' ? 'Загрузите научные материалы, чтобы подготовить данные для будущей патентной заявки.' : content.description}</p>
-                <button className="primary-button" onClick={() => setPage(role === 'chemist' ? 'materials' : 'issues')}>
-                  {role === 'chemist' && <UploadCloud aria-hidden="true" />}
-                  {role === 'chemist' ? (files.length ? 'Открыть материалы' : 'Загрузить документы') : content.action}
-                  <ArrowRight aria-hidden="true" />
-                </button>
-              </div>
-            </section>
-            <div className="dashboard-grid">
-              <section className="panel overview-card">
-                <h2><ListChecks /> Мои задачи <span className="card-count">{open.length}</span></h2>
-                <div className="card-body">
-                  {open.length ? open.slice(0, 2).map(issue => (
-                    <button className="task-preview" key={issue.id} onClick={() => setPage('issues')}>
-                      <span className={`task-dot ${issue.priority}`} />
-                      <span>{issue.title}</span>
-                      <ArrowRight aria-hidden="true" />
-                    </button>
-                  )) : <p>Все демонстрационные задачи отмечены</p>}
-                </div>
-                <button className="text-button" onClick={() => setPage('issues')}>Все задачи <ArrowRight /></button>
-              </section>
-              <section className="panel overview-card">
-                <h2>{role === 'chemist' ? <FolderOpen /> : <FileText />}{role === 'chemist' ? 'Исходные материалы' : 'Черновик заявки'}</h2>
-                <div className="card-body">
-                  {role === 'chemist' ? <>
-                    <strong className="metric">{files.length}</strong>
-                    <p>{files.length ? 'Файлов выбрано локально' : 'Добавьте научные материалы'}</p>
-                  </> : <>
-                    <strong className="metric">4</strong>
-                    <p>Раздела в структуре заявки</p>
-                    <p className="card-note">Генерация пока не подключена</p>
-                  </>}
-                </div>
-                <button className="text-button" onClick={() => setPage(role === 'chemist' ? 'materials' : 'draft')}>{role === 'chemist' ? (files.length ? 'Открыть материалы' : 'Добавить файлы') : 'Открыть черновик'} <ArrowRight /></button>
-              </section>
-              <section className="panel overview-card">
-                <h2><CheckCircle /> Прогресс проверки</h2>
-                <div className="card-body">
-                  <strong className="metric">{progress}%</strong>
-                  <progress value={progress} max={100} aria-label="Доля отмеченных демонстрационных задач" />
-                  <p>{issues.length - open.length} из {issues.length} задач отмечено</p>
-                </div>
-                <button className="text-button" onClick={() => setPage('issues')}>Посмотреть статус <ArrowRight /></button>
-              </section>
-            </div>
-          </> : <section className="subpage">
-            <button className="text-button" onClick={() => setPage('overview')}>← К обзору</button>
-            <h1>{pageTitle(role, page)}</h1>
-            {page === 'issues' ? <>
-              <p className="muted">Тестовые задачи для текущего рабочего пространства. Отметка не является экспертным согласованием.</p>
-              <div className="issue-list">{issues.map(issue => <article className="panel issue" key={issue.id}>
-                <div><span className={`priority ${issue.priority}`}>{issue.priority === 'high' ? 'Высокий' : 'Средний'} приоритет</span><h2>{issue.title}</h2><p>{issue.source}</p></div>
-                <button className="secondary-button" aria-pressed={reviewed.includes(issue.id)} onClick={() => toggleIssue(issue.id)}>{reviewed.includes(issue.id) ? 'Вернуть в список' : 'Отметить проверенной'}</button>
-              </article>)}</div>
-            </> : page === 'materials' ? <MaterialsUpload files={files} onFilesChange={setFiles} /> : <div className="panel"><h2>Раздел в разработке</h2><p>На этом этапе готова навигация. Функциональность добавим отдельно.</p></div>}
-          </section>}
-          <footer className="workspace-footer">PatentFlow · Прототип интерфейса · Без подключения к API</footer>
-        </main>
-      </div>
-    </div>
-  )
-}
-
 const allowedExtensions = new Set(['sdf', 'csv', 'xlsx', 'xls', 'docx', 'pdf', 'txt'])
 const acceptFiles = '.sdf,.csv,.xlsx,.xls,.docx,.pdf,.txt'
+
+function fileKey(file: File) {
+  return `${file.name}_${file.size}_${file.lastModified}`
+}
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} Б`
@@ -110,68 +34,391 @@ function formatSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
 }
 
-function fileKey(file: File) {
-  return JSON.stringify([file.name, file.size, file.lastModified])
-}
+export default function App() {
+  const [role, setRole] = useState<Role>('chemist')
+  const [page, setPage] = useState<Page>('overview')
+  const [reviewed, setReviewed] = useState<string[]>([])
+  const [files, setFiles] = useState<File[]>([])
 
-function MaterialsUpload({ files, onFilesChange }: {
-  files: File[]
-  onFilesChange: (update: (previous: File[]) => File[]) => void
-}) {
-  const inputRef = useRef<HTMLInputElement>(null)
-  const [dragging, setDragging] = useState(false)
-  const [message, setMessage] = useState('')
+  const content = roleContent[role]
+  const issues = demoIssues.filter((issue) => issue.role === role)
+  const openIssues = issues.filter((issue) => !reviewed.includes(issue.id))
+  const progress = issues.length ? Math.round(((issues.length - openIssues.length) / issues.length) * 100) : 0
 
-  function addFiles(incoming: File[]) {
-    const valid = incoming.filter(file => allowedExtensions.has(file.name.split('.').pop()?.toLowerCase() ?? ''))
-    const invalid = incoming.filter(file => !valid.includes(file))
-    const existing = new Set(files.map(fileKey))
-    let duplicates = 0
-    const additions = valid.filter(file => {
-      const key = fileKey(file)
-      if (existing.has(key)) { duplicates++; return false }
-      existing.add(key)
-      return true
-    })
-    onFilesChange(previous => {
-      const keys = new Set(previous.map(fileKey))
-      return [...previous, ...additions.filter(file => !keys.has(fileKey(file)))]
-    })
-    const notices = []
-    if (invalid.length) notices.push(`Не добавлено (неподдерживаемый формат): ${invalid.map(file => file.name).join(', ')}`)
-    if (duplicates) notices.push(`Повторных файлов пропущено: ${duplicates}`)
-    setMessage(notices.join('. '))
+  function switchRole(next: Role) {
+    setRole(next)
+    setPage('overview')
+  }
+
+  function toggleIssue(id: string) {
+    setReviewed((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    )
+  }
+
+  function openPrimaryAction() {
+    if (role === 'chemist') {
+      setPage('materials')
+      return
+    }
+    setPage('issues')
+  }
+
+  function openSecondaryAction() {
+    if (role === 'chemist') {
+      setPage('editor')
+      return
+    }
+    setPage('draft')
   }
 
   return (
-    <div className="materials-workspace">
-      <p className="muted materials-intro">Добавьте структуры соединений, таблицы результатов и текстовые материалы исследования.</p>
-      <div className={`panel materials-dropzone${dragging ? ' is-dragging' : ''}`}
-        onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragging(true) }}
-        onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}
-        onDrop={event => { event.preventDefault(); setDragging(false); addFiles(Array.from(event.dataTransfer.files)) }}>
-        <div className="upload-symbol"><UploadCloud aria-hidden="true" /></div>
-        <h2>Перетащите документы сюда</h2>
-        <p>Или выберите несколько файлов на компьютере</p>
-        <button type="button" className="primary-button" onClick={() => inputRef.current?.click()}><Plus aria-hidden="true" /> Выбрать файлы</button>
-        <input ref={inputRef} type="file" multiple accept={acceptFiles} hidden onChange={event => { addFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} />
-        <p className="formats-note">SDF · XLSX · XLS · CSV · DOCX · PDF · TXT</p>
-      </div>
-      {message && <p className="upload-message" role="status">{message}</p>}
-      <section className="panel materials-list">
-        <h2><FolderOpen aria-hidden="true" /> Выбранные документы <span className="card-count">{files.length}</span></h2>
-        {!files.length ? <p>Пока нет документов. Добавьте файлы, чтобы собрать материалы проекта.</p> : files.map(file => (
-          <div className="material-row" key={fileKey(file)}>
-            <div className="material-icon"><FileText aria-hidden="true" /></div>
-            <div className="material-info"><strong>{file.name}</strong><small>{file.name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)}</small></div>
-            <button type="button" className="remove-file" title="Удалить файл" aria-label={`Удалить ${file.name}`} onClick={() => onFilesChange(previous => previous.filter(item => fileKey(item) !== fileKey(file)))}><Trash2 aria-hidden="true" /></button>
-          </div>
-        ))}
-      </section>
-      <div className="materials-actions">
-        <p>Файлы выбраны локально и хранятся до обновления страницы. Анализ и отправка на сервер пока не подключены.</p>
-        <button type="button" className="primary-button" disabled>Начать анализ <ArrowRight aria-hidden="true" /></button>
+    <div className="patent-app" data-role={role}>
+      <AppHeader role={role} onRoleChange={switchRole} onHome={() => setPage('overview')} />
+
+      <div className="workspace">
+        <Sidebar role={role} page={page} count={openIssues.length} onNavigate={setPage} />
+
+        <main className="main-content">
+          {page === 'overview' ? (
+            <OverviewScreen
+              role={role}
+              content={content}
+              files={files}
+              openIssues={openIssues.length}
+              progress={progress}
+              onPrimaryAction={openPrimaryAction}
+              onSecondaryAction={openSecondaryAction}
+              onOpenIssues={() => setPage('issues')}
+              onOpenMaterials={() => setPage(role === 'chemist' ? 'materials' : 'draft')}
+            />
+          ) : (
+            <section className="subpage">
+              <button type="button" className="back-link" onClick={() => setPage('overview')}>
+                ← К обзору
+              </button>
+              <h1 className="subpage-title">{pageTitle(role, page)}</h1>
+
+              {page === 'materials' && <MaterialsUpload files={files} setFiles={setFiles} />}
+              {page === 'issues' && (
+                <IssuesPage role={role} reviewed={reviewed} onToggleIssue={toggleIssue} />
+              )}
+              {page === 'history' && <HistoryPage />}
+              {page === 'editor' && (
+                <PlaceholderPage
+                  icon={<PenSquare aria-hidden="true" />}
+                  title="Редактор заявки"
+                  description="Здесь можно разместить рабочий редактор текста заявки, быстрые правки и комментарии по структуре документа."
+                />
+              )}
+              {page === 'markush' && (
+                <PlaceholderPage
+                  icon={<Hexagon aria-hidden="true" />}
+                  title="Формулы Маркуша"
+                  description="Раздел для просмотра и проверки формул Маркуша, описания заместителей и связанных замечаний ИИ."
+                />
+              )}
+              {page === 'draft' && (
+                <PlaceholderPage
+                  icon={<FileText aria-hidden="true" />}
+                  title="Черновик заявки"
+                  description="Здесь можно показать структуру заявки, основные разделы и переход к полному редактору документа."
+                />
+              )}
+              {page === 'claims' && (
+                <PlaceholderPage
+                  icon={<Scale aria-hidden="true" />}
+                  title="Притязания"
+                  description="Раздел для проверки объема правовой охраны, формулировок независимых и зависимых притязаний."
+                />
+              )}
+            </section>
+          )}
+
+        </main>
       </div>
     </div>
+  )
+}
+
+type OverviewProps = {
+  role: Role
+  content: {
+    heading: string
+    description: string
+    primaryAction: string
+    secondaryAction: string
+  }
+  files: File[]
+  openIssues: number
+  progress: number
+  onPrimaryAction: () => void
+  onSecondaryAction: () => void
+  onOpenIssues: () => void
+  onOpenMaterials: () => void
+}
+
+function OverviewScreen({
+  role,
+  content,
+  files,
+  openIssues,
+  progress,
+  onPrimaryAction,
+  onSecondaryAction,
+  onOpenIssues,
+  onOpenMaterials,
+}: OverviewProps) {
+  const progressTotal = role === 'chemist' ? 3 : 2
+
+  return (
+    <section className="overview-screen">
+      <div className="breadcrumbs">‹ Проект 01</div>
+
+      <section className="hero-card">
+        <HeroPattern role={role} />
+
+        <div className="hero-copy">
+          <h1>{content.heading}</h1>
+          <p>{content.description}</p>
+
+          <div className="hero-actions">
+            <button type="button" className="primary-button" onClick={onPrimaryAction}>
+              {role === 'chemist' ? <Upload aria-hidden="true" /> : <ListChecks aria-hidden="true" />}
+              {content.primaryAction}
+            </button>
+            <button type="button" className="secondary-button" onClick={onSecondaryAction}>
+              {role === 'chemist' ? <Play aria-hidden="true" /> : <FileText aria-hidden="true" />}
+              {content.secondaryAction}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div className="dashboard-grid">
+        <article className="stat-card">
+          <div className="stat-card__header">
+            <span className="stat-icon"><ListChecks aria-hidden="true" /></span>
+            <h2>Мои задачи</h2>
+          </div>
+          <strong className="metric">{openIssues}</strong>
+          <p>Требуют внимания</p>
+          <button type="button" className="text-button" onClick={onOpenIssues}>
+            Открыть задачи <ArrowRight aria-hidden="true" />
+          </button>
+        </article>
+
+        <article className="stat-card">
+          <div className="stat-card__header">
+            <span className="stat-icon">
+              {role === 'chemist' ? <FolderOpen aria-hidden="true" /> : <FileText aria-hidden="true" />}
+            </span>
+            <h2>{role === 'chemist' ? 'Исходные материалы' : 'Черновик заявки'}</h2>
+          </div>
+          <strong className="metric">{role === 'chemist' ? `${files.length} файлов` : '—'}</strong>
+          <p>{role === 'chemist' ? 'Загружено в проект' : 'Генерация пока не подключена'}</p>
+          <button type="button" className="text-button" onClick={onOpenMaterials}>
+            {role === 'chemist' ? 'К материалам' : 'Открыть'} <ArrowRight aria-hidden="true" />
+          </button>
+        </article>
+
+        <article className="stat-card">
+          <div className="stat-card__header">
+            <span className="stat-icon"><CheckCircle2 aria-hidden="true" /></span>
+            <h2>Прогресс проверки</h2>
+          </div>
+          <strong className="metric">{progress}%</strong>
+          <progress value={progress} max={100} aria-label="Прогресс проверки" />
+          <p>Выполнено {Math.round((progress / 100) * progressTotal)} из {progressTotal} задач</p>
+        </article>
+      </div>
+    </section>
+  )
+}
+
+function MaterialsUpload({
+  files,
+  setFiles,
+}: {
+  files: File[]
+  setFiles: Dispatch<SetStateAction<File[]>>
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [message, setMessage] = useState('')
+
+  function addFiles(incoming: File[]) {
+    const valid = incoming.filter((file) =>
+      allowedExtensions.has(file.name.split('.').pop()?.toLowerCase() ?? ''),
+    )
+    const invalid = incoming.filter((file) => !valid.includes(file))
+
+    setFiles((previous) => {
+      const used = new Set(previous.map(fileKey))
+      const additions = valid.filter((file) => {
+        const key = fileKey(file)
+        if (used.has(key)) return false
+        used.add(key)
+        return true
+      })
+      return [...previous, ...additions]
+    })
+
+    if (invalid.length) {
+      setMessage(`Не добавлено: ${invalid.map((file) => file.name).join(', ')}`)
+    } else {
+      setMessage('')
+    }
+  }
+
+  return (
+    <div className="content-stack">
+      <section className="panel upload-panel">
+        <h2>Загрузка материалов</h2>
+        <p className="muted">
+          Добавьте структуры соединений, таблицы результатов и сопроводительные документы.
+        </p>
+        <div className="upload-box">
+          <div className="upload-box__icon">
+            <Upload aria-hidden="true" />
+          </div>
+          <h3>Перетащите документы сюда</h3>
+          <p>Или выберите файлы вручную</p>
+          <button type="button" className="primary-button" onClick={() => inputRef.current?.click()}>
+            <Plus aria-hidden="true" />
+            Выбрать файлы
+          </button>
+          <input
+            ref={inputRef}
+            type="file"
+            multiple
+            accept={acceptFiles}
+            hidden
+            onChange={(event) => {
+              addFiles(Array.from(event.target.files ?? []))
+              event.target.value = ''
+            }}
+          />
+          <small>SDF · CSV · XLSX · XLS · DOCX · PDF · TXT</small>
+        </div>
+        {message && <p className="upload-message">{message}</p>}
+      </section>
+
+      <section className="panel file-list-panel">
+        <h2>Выбранные документы</h2>
+        {!files.length ? (
+          <p className="muted">Пока нет загруженных файлов.</p>
+        ) : (
+          <div className="file-list">
+            {files.map((file) => (
+              <div className="file-row" key={fileKey(file)}>
+                <div>
+                  <strong>{file.name}</strong>
+                  <small>
+                    {file.name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="ghost-icon-button"
+                  onClick={() => setFiles((previous) => previous.filter((item) => fileKey(item) !== fileKey(file)))}
+                  aria-label={`Удалить ${file.name}`}
+                >
+                  <Trash2 aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function IssuesPage({
+  role,
+  reviewed,
+  onToggleIssue,
+}: {
+  role: Role
+  reviewed: string[]
+  onToggleIssue: (id: string) => void
+}) {
+  const items = demoIssues.filter((issue) => issue.role === role)
+
+  return (
+    <section className="content-stack">
+      <p className="muted">
+        Здесь отображаются замечания ИИ, которые нужно проверить и обработать в рамках текущей роли.
+      </p>
+
+      <div className="issue-list">
+        {items.map((issue) => {
+          const done = reviewed.includes(issue.id)
+          return (
+            <article className="panel issue-card" key={issue.id}>
+              <div>
+                <span className={`priority priority--${issue.priority}`}>
+                  {issue.priority === 'high' ? 'Высокий приоритет' : 'Средний приоритет'}
+                </span>
+                <h2>{issue.title}</h2>
+                <p>{issue.source}</p>
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                aria-pressed={done}
+                onClick={() => onToggleIssue(issue.id)}
+              >
+                {done ? 'Вернуть в список' : 'Отметить выполненной'}
+              </button>
+            </article>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function HistoryPage() {
+  return (
+    <section className="content-stack">
+      <p className="muted">История правок и действий по проекту. Здесь можно показывать версии и изменения после повторного анализа ИИ.</p>
+      <div className="history-list">
+        {changeHistory.map((item) => (
+          <article className="panel history-card" key={item.id}>
+            <div className="history-card__icon">
+              <History aria-hidden="true" />
+            </div>
+            <div className="history-card__body">
+              <div className="history-card__meta">
+                <strong>{item.title}</strong>
+                <span>{item.date}</span>
+              </div>
+              <p>
+                <b>{item.author}:</b> {item.description}
+              </p>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function PlaceholderPage({
+  icon,
+  title,
+  description,
+}: {
+  icon: ReactNode
+  title: string
+  description: string
+}) {
+  return (
+    <article className="panel placeholder-panel">
+      <div className="placeholder-icon">{icon}</div>
+      <h2>{title}</h2>
+      <p>{description}</p>
+    </article>
   )
 }
