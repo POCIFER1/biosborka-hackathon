@@ -11,6 +11,7 @@ import {
   Plus,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
+import WorkspaceTools from './components/WorkspaceTools'
 import Sidebar from './components/Sidebar'
 import { pageTitle } from './data/navigation'
 import HeroPattern from './components/HeroPattern'
@@ -43,8 +44,9 @@ export default function App() {
   const [role, setRole] = useState<Role>('chemist')
   const [page, setPage] = useState<Page>('overview')
   const materials = useMaterials()
-  const { files, selectedFiles } = materials
-  const projectId = files[0]?.project_id
+  const { selectedFiles } = materials
+  const projectId = materials.projectId
+  const [tool, setTool] = useState<'profile' | 'notifications' | null>(null)
   const preparation = usePreparation()
   const preparationCurrent = preparationMatchesFiles(preparation.context, selectedFiles)
 
@@ -81,7 +83,9 @@ export default function App() {
 
   return (
     <div className="patent-app" data-role={role}>
-      <AppHeader role={role} onRoleChange={switchRole} onHome={() => setPage('overview')} />
+      <AppHeader role={role} onRoleChange={switchRole} onHome={() => setPage('overview')}
+        onNotifications={() => setTool('notifications')} onProfile={() => setTool('profile')} />
+      {tool && <WorkspaceTools key={`${tool}-${projectId}`} mode={tool} projectId={projectId} onClose={() => setTool(null)} onTasks={() => { setTool(null); setPage('issues') }} />}
 
       <div className="workspace">
         <Sidebar role={role} page={page} count={openIssues} onNavigate={setPage} />
@@ -367,8 +371,9 @@ function MaterialsUpload({ materials, processing, preparation }: {
                 <button
                   type="button"
                   className="ghost-icon-button"
-                  disabled
-                  title="Удаление загруженных оригиналов пока недоступно"
+                  disabled={selectionDisabled}
+                  onClick={() => void materials.archive(file)}
+                  title="Удалить версию из материалов с возможностью восстановления"
                   aria-label={`Удалить ${file.original_name}`}
                 >
                   <Trash2 aria-hidden="true" />
@@ -378,6 +383,12 @@ function MaterialsUpload({ materials, processing, preparation }: {
           </div>
         )}
       </section>
+      {!!materials.archivedFiles.length && <details className="panel content-stack"><summary>Удалённые версии документов · {materials.archivedFiles.length}</summary>
+        <p>Оригиналы прошлых запусков сохранены. Восстановленная версия снова станет доступна для выбора.</p>
+        {materials.archivedFiles.map((file) => <div key={file.id} className="file-row"><span>{file.original_name} · Версия {file.version}</span>
+          <button type="button" className="text-button" disabled={selectionDisabled} onClick={() => void materials.archive(file, true)}>Восстановить {file.original_name}, версия {file.version}</button>
+        </div>)}
+      </details>}
       {inspected && preparation && <ExtractedRecords
         key={`${inspected.id}-${preparation.runId}`}
         file={inspected}

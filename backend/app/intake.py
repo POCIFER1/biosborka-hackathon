@@ -46,11 +46,16 @@ class Intake:
                 media_type = validate_format(name, staged.path)
                 storage_key = self.storage.publish(staged)
                 with self.sessions.begin() as db:
-                    require_project(db, project_id, lock=True)
+                    project = require_project(db, project_id, lock=True)
                     existing = db.scalar(select(SourceFile).filter_by(
                         project_id=project_id, sha256=staged.sha256
                     ))
                     if existing is not None:
+                        from backend.app.workspace import archived_ids
+                        if str(existing.id) in archived_ids(project.config):
+                            project.config = {**project.config, "workspace": {
+                                **project.config["workspace"], "archived_source_ids": sorted(
+                                    archived_ids(project.config) - {str(existing.id)})}}
                         return existing, False
                     previous = db.scalar(select(func.max(SourceFile.version)).where(
                         SourceFile.project_id == project_id, SourceFile.original_name == name
@@ -80,7 +85,9 @@ class Intake:
             if source_ids is not None:
                 files = files.where(SourceFile.id.in_(source_ids))
             ordered = files.order_by(SourceFile.original_name, SourceFile.version.desc())
-            sources = list(db.scalars(ordered))
+            from backend.app.workspace import archived_ids
+            archived = archived_ids(project.config)
+            sources = [item for item in db.scalars(ordered) if str(item.id) not in archived]
             if source_ids is not None:
                 if len(sources) != len(set(source_ids)):
                     raise Problem("UNKNOWN_SOURCE", "At least one source is unavailable")

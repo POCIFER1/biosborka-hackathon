@@ -34,6 +34,7 @@ export type EnglishContent =
   | { kind: 'image'; caption: string; image_png: string }
 
 export type Draft = DraftSummary & {
+  prose_suggestions?: { text: string; status: string; fact_ids: string[] }[]
   formula_priorities?: { fact_id: string; variant_id: string | null; evidence_ids: string[]; uses: string[]; risk: FormulaRisk }[]
   english_content?: EnglishContent[]
   english_translations?: Record<string, { source: string; english: string }>
@@ -54,7 +55,14 @@ export type DraftPlan = {
   plan: unknown
   completed_block_ids: string[]
 }
-export type DraftSettings = { approval_id: string; language: 'en'; title?: string }
+export type ActivityBand = { label: string; lower?: string; upper?: string; lower_inclusive: boolean; upper_inclusive: boolean }
+export type ActivityProfile = { assay_id: string; endpoint: string; unit: string; bands: ActivityBand[] }
+export type DraftSettings = {
+  approval_id: string; language: 'en'; title?: string; include_abstract?: boolean
+  compound_order?: string[]; activity_profiles?: ActivityProfile[]
+  external_sections?: Partial<Record<'TECHNICAL FIELD' | 'BACKGROUND', string>>
+  drafting_context_ids?: string[]; suggest_prose?: boolean; request_revision?: string
+}
 export type DraftEdit = {
   expected_version: number
   editor_id: string
@@ -82,6 +90,8 @@ export const drafts = {
     request<DraftPlan>(path(project) + `/${id}/plan`, { signal }),
   resume: (project: string, id: string) =>
     request<{ run_id: string; status: string }>(path(project) + `/${id}/resume`, { method: 'POST' }),
+  regenerate: (project: string, id: string, block: string, body: { expected_version: number; editor_id: string; rationale: string }) =>
+    request<Draft>(path(project) + `/${id}/blocks/${encodeURIComponent(block)}/regenerate`, jsonBody(body)),
 }
 
 export function editableBlock(block: DraftBlock): boolean {

@@ -1,5 +1,6 @@
+import { reviewerName } from '../api/profile'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiError } from '../api/client'
+import { api, ApiError, type Run } from '../api/client'
 import { exportsApi, canAcceptExport, type ExportReport, type ExportSettings } from '../api/exports'
 import type { Draft } from '../api/drafts'
 
@@ -22,6 +23,7 @@ export default function DraftExport({ projectId, draft, onStale }: {
   const [message, setMessage] = useState(restored.error)
   const [revision, setRevision] = useState(0)
   const lock = useRef(false)
+  const [history, setHistory] = useState<Run[]>([])
 
   useEffect(() => {
     if (!validationId) return
@@ -112,6 +114,17 @@ export default function DraftExport({ projectId, draft, onStale }: {
     <section className="panel content-stack">
       <h2>Проверка и экспорт DOCX</h2>
       <p>Проверяется версия {draft.version}. После успешной проверки требуется экспертное принятие.</p>
+      <details><summary>Предыдущие проверки этой версии</summary>
+        <button type="button" className="text-button" disabled={busy} onClick={() => void act(async () => {
+          const all: Run[] = []; let page: Run[]
+          do { page = await api.runs(projectId, 'patent_export', all.length); all.push(...page) } while (page.length === 100)
+          const matching = all.filter((item) => item.result?.draft_id === draft.id && item.result?.draft_version === draft.version)
+          setHistory(matching); setMessage(matching.length ? 'Проверки текущей версии загружены.' : 'Опубликованных проверок этой версии пока нет.')
+        })}>Загрузить сохранённые проверки</button>
+        {!!history.length && <label>Сохранённая проверка<select disabled={busy} value={validationId} onChange={(event) => {
+          localStorage.setItem(key, event.target.value); setValidationId(event.target.value); setReport(null); setRevision((n) => n + 1)
+        }}><option value="">Выберите отчёт</option>{history.map((item) => <option key={item.id} value={item.id}>{item.id} · {String(item.result?.status)} · {String(item.result?.purpose)}</option>)}</select></label>}
+      </details>
       <fieldset disabled={busy || !current}>
         <label>Назначение проверки
           <select value={purpose} onChange={(event) => setPurpose(event.target.value as typeof purpose)}>
@@ -137,7 +150,7 @@ export default function DraftExport({ projectId, draft, onStale }: {
       {passed && current && !report?.acceptance && (
         <form className="content-stack" onSubmit={(event) => void accept(event)}>
           <fieldset disabled={busy}>
-            <label>Проверяющий<input name="reviewer" required maxLength={200} /></label>
+            <label>Проверяющий<input name="reviewer" defaultValue={reviewerName()} required maxLength={200} /></label>
             <label>Основание принятия<textarea name="rationale" required maxLength={2000} /></label>
             <button type="submit" className="secondary-button">Принять проверенную версию</button>
           </fieldset>

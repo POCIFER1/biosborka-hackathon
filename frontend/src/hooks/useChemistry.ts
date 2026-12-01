@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import { chemistry, type Analysis, type AnalysisSettings, type Variants, type Validation } from '../api/chemistry'
+import { chemistry, type Analysis, type AnalysisSettings, type MarkushSettings, type Variants, type Validation } from '../api/chemistry'
 
 type Kind = 'analysis' | 'markush' | 'validation'
 type Workflow = {
@@ -93,7 +93,7 @@ export function useChemistry(projectId: string, matchRunId: string) {
     return () => { controller.abort(); clearTimeout(timer) }
   }, [workflow, revision, projectId, save, restored.error])
 
-  async function start(kind: 'analysis' | 'markush', series = '', core = '', settings?: AnalysisSettings) {
+  async function start(kind: 'analysis' | 'markush', series = '', core = '', settings?: AnalysisSettings, rules?: MarkushSettings) {
     if (busy || locked.current) return
     locked.current = true
     setBusy(true)
@@ -102,7 +102,7 @@ export function useChemistry(projectId: string, matchRunId: string) {
       if (kind === 'markush' && !workflow.analysisId) throw new Error('Сначала выполните химический анализ.')
       const run = kind === 'analysis'
         ? await chemistry.analyze(projectId, matchRunId, settings)
-        : await chemistry.generate(projectId, workflow.analysisId!, series, core)
+        : await chemistry.generate(projectId, workflow.analysisId!, series, core, rules)
       const next = kind === 'analysis'
         ? { analysisId: run.id, pending: { id: run.id, kind } }
         : { ...workflow, markushRunId: run.id, pending: { id: run.id, kind } }
@@ -119,6 +119,17 @@ export function useChemistry(projectId: string, matchRunId: string) {
   }
   return {
     workflow, analysis, variants, validation, busy, message, start,
+    validate: async () => {
+      if (busy || !workflow.markushRunId) return
+      setBusy(true)
+      try {
+        const run = await chemistry.validate(projectId, workflow.markushRunId)
+        save({ ...workflow, pending: { id: run.id, kind: 'validation' } })
+      } catch (error) { setMessage(error instanceof Error ? error.message : 'Проверка не запущена.'); setBusy(false) }
+    },
+    restore: (analysisId: string, markushRunId?: string) => {
+      if (!busy) { setAnalysis(null); setVariants(null); setValidation(null); save({ analysisId, markushRunId }) }
+    },
     refresh: () => { setValidation(null); setRevision((value) => value + 1) },
   }
 }

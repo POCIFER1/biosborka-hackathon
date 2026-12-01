@@ -1,7 +1,12 @@
+import { reviewerName } from '../api/profile'
 import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { chemistry } from '../api/chemistry'
-import { drafts, editableBlock, documentText, type Draft, type DraftBlock } from '../api/drafts'
+import { drafts, editableBlock, documentText, type Draft, type DraftBlock, type DraftSettings } from '../api/drafts'
+import type { Context } from '../api/knowledge'
+import KnowledgeSearch from './KnowledgeSearch'
+import DraftOptions from './DraftOptions'
+import RestoreDraftBlock from './RestoreDraftBlock'
 import PatentCriteriaReview from './PatentCriteriaReview'
 import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
@@ -50,7 +55,7 @@ function BlockEditor({ block, draft, projectId, onUpdated }: {
               setFacts((previous) => event.target.checked ? [...previous, id] : previous.filter((item) => item !== id))} />{id}</label>
           ))}
         </fieldset>
-        <label>Редактор<input name="editor" required maxLength={200} /></label>
+        <label>Редактор<input name="editor" defaultValue={reviewerName()} required maxLength={200} /></label>
         <label>Основание правки<textarea name="rationale" required maxLength={2000} /></label>
         <button type="submit" className="secondary-button" disabled={!facts.length || facts.length > 100}>{busy ? 'Сохранение…' : 'Сохранить новую версию'}</button>
       </fieldset>
@@ -106,6 +111,8 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
   const [approvalMessage, setApprovalMessage] = useState('')
   const [approvalLoading, setApprovalLoading] = useState(true)
   const [revision, setRevision] = useState(0)
+  const [settings, setSettings] = useState<DraftSettings>({ approval_id: '', language: 'en' })
+  const [contexts, setContexts] = useState<Context[]>([])
   useEffect(() => {
     const controller = new AbortController()
     async function load() {
@@ -157,20 +164,32 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
             const form = new FormData(event.currentTarget)
             const title = String(form.get('title')).trim()
             void workspace.create({
+              ...settings,
               approval_id: approvalId,
               language: 'en',
+              compound_order: settings.compound_order?.map((id) => id.trim()).filter(Boolean),
               ...(title ? { title } : {}),
             })
           }}>
             <fieldset disabled={workspace.busy || approvalLoading || !approvalId}>
               <label>Название заявки на английском<input name="title" maxLength={200} placeholder="Patent application title" /></label>
               <p>Язык документа — English</p>
+              <DraftOptions value={settings} onChange={setSettings} contexts={contexts} />
               <button type="submit" className="primary-button">Сформировать черновик</button>
             </fieldset>
           </form>
         </details>
       </section>
+      <KnowledgeSearch projectId={projectId} purpose="PATENT_DRAFT" onSelect={(context) => {
+        setContexts((items) => [...items.filter((item) => item.run_id !== context.run_id), context])
+        setSettings((value) => ({ ...value, drafting_context_ids: [...new Set([...(value.drafting_context_ids ?? []), context.run_id])] }))
+        setCriteriaNotice('Источник выбран. Он будет использован при создании следующего черновика.')
+      }} />
       {draft && <>
+        {!!draft.prose_suggestions?.length && <section className="panel content-stack"><h2>Предложения текста для проверки</h2>
+          {draft.prose_suggestions.map((item, index) => <article key={index}><p>{documentText(draft, item.text)}</p><p>Факты — {item.fact_ids.join(', ')}</p></article>)}
+          <p>Проверьте формулировку по источникам перед переносом в редактируемый блок заявки.</p>
+        </section>}
         <PatentCriteriaReview key={`criteria-${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onSaved={() => {
           setCriteriaNotice('Экспертная оценка сохранена. Состояние утверждения и черновика обновлено.')
           setRevision((value) => value + 1)
@@ -200,6 +219,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
             <h2>{section.name}</h2>
             {section.blocks.map((block) => <article className="content-stack" key={block.id}>
               <BlockView block={block} draft={draft} />
+              <RestoreDraftBlock projectId={projectId} draft={draft} blockId={block.id} onUpdated={workspace.updated} />
               {editableBlock(block) && <details open={mode === 'editor'}>
                 <summary>Редактировать текст</summary>
                 <BlockEditor key={`${draft.id}-${draft.version}-${block.id}`} block={block} draft={draft} projectId={projectId} onUpdated={workspace.updated} />

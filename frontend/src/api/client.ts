@@ -7,6 +7,7 @@ export type SourceFile = {
   sha256: string
   media_type: string
   parse_status: string
+  archived?: boolean
 }
 
 export type Run = {
@@ -19,7 +20,7 @@ export type Run = {
   error: { code: string; message: string; stage: string } | null
 }
 
-type Project = { id: string; name: string; status: string; config: Record<string, unknown> }
+export type Project = { id: string; name: string; status: string; config: Record<string, unknown>; config_hash: string }
 
 export class ApiError extends Error {
   status: number
@@ -70,7 +71,14 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'PatentFlow', config: {} }),
   }),
-  files: (projectId: string) => request<SourceFile[]>(`/projects/${projectId}/files`),
+  project: (projectId: string, signal?: AbortSignal) => request<Project>(`/projects/${projectId}`, { signal }),
+  updateProject: (projectId: string, body: { expected_config_hash: string; name: string; knowledge_enabled: boolean }) =>
+    request<Project>(`/projects/${projectId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  runs: (projectId: string, stage: string, offset = 0, signal?: AbortSignal) =>
+    request<Run[]>(`/projects/${projectId}/runs?stage=${encodeURIComponent(stage)}&offset=${offset}&limit=100`, { signal }),
+  files: (projectId: string, includeArchived = false) => request<SourceFile[]>(`/projects/${projectId}/files${includeArchived ? '?include_archived=true' : ''}`),
+  archive: (projectId: string, sourceId: string, restore = false) =>
+    request<SourceFile>(`/projects/${projectId}/files/${sourceId}${restore ? '/restore' : ''}`, { method: restore ? 'POST' : 'DELETE' }),
   upload: (projectId: string, file: File) => {
     const body = new FormData()
     body.append('file', file)

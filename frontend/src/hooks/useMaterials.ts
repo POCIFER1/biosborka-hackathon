@@ -12,6 +12,7 @@ export function useMaterials() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [loadError, setLoadError] = useState(false)
+  const [activeProjectId, setActiveProjectId] = useState<string>()
   const projectId = useRef<string | null>(null)
   const locked = useRef(false)
 
@@ -23,8 +24,9 @@ export function useMaterials() {
     setLoadError(false)
     try {
       projectId.current = localStorage.getItem(projectKey)
+      setActiveProjectId(projectId.current ?? undefined)
       if (projectId.current) {
-        const sources = await api.files(projectId.current)
+        const sources = await api.files(projectId.current, true)
         setFiles(sources)
         try {
           setExcludedNames(readMaterialSelection(projectId.current))
@@ -65,6 +67,7 @@ export function useMaterials() {
             const project = await api.createProject()
             localStorage.setItem(projectKey, project.id)
             projectId.current = project.id
+            setActiveProjectId(project.id)
           }
           const source = await api.upload(projectId.current, file)
           setFiles((previous) => {
@@ -99,9 +102,22 @@ export function useMaterials() {
     }
   }
 
+  async function archive(file: SourceFile, restore = false) {
+    if (locked.current || !projectId.current) return
+    locked.current = true; setBusy(true)
+    try {
+      const source = await api.archive(projectId.current, file.id, restore)
+      setFiles((items) => items.map((item) => item.id === source.id ? source : item))
+      setMessage(restore ? 'Версия документа восстановлена.' : 'Версия документа удалена из материалов. Её можно восстановить ниже. Источники прошлых запусков сохранены.')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Не удалось изменить документ.') }
+    finally { locked.current = false; setBusy(false) }
+  }
+  const active = files.filter((file) => !file.archived)
+
   return {
-    files, busy, message, loadError, selectionError, refresh, upload,
-    selectedFiles: selectionError ? [] : selectedMaterials(files, excludedNames),
+    files: active, archivedFiles: files.filter((file) => file.archived), projectId: activeProjectId,
+    busy, message, loadError, selectionError, refresh, upload, archive,
+    selectedFiles: selectionError ? [] : selectedMaterials(active, excludedNames),
     selectAll: () => updateSelection([]),
     clearSelection: () => updateSelection([...new Set(files.map((file) => file.original_name))]),
     toggleSelection: (file: SourceFile, included: boolean) => updateSelection(

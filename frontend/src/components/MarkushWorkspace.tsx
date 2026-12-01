@@ -1,9 +1,15 @@
+import { reviewerName } from '../api/profile'
 import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
-import { chemistry, type AnalysisSettings, type ChemistryIssue, type Variant, type Validation } from '../api/chemistry'
+import { chemistry, type AnalysisSettings, type MarkushSettings, type ChemistryIssue, type Variant, type Validation } from '../api/chemistry'
 import { useChemistry } from '../hooks/useChemistry'
 import { riskOrder } from '../api/formulaRisk'
 import FormulaRisk from './FormulaRisk'
+import FormulaSetReview from './FormulaSetReview'
+import { AnalysisOptions, MarkushOptions, ExpertSeriesOptions } from './ChemistryOptions'
+import { analysisSettings, cleanRules } from '../api/chemistrySettings'
+import KnowledgeSearch from './KnowledgeSearch'
+import ChemistryHistory from './ChemistryHistory'
 
 function Issues({ items }: { items: ChemistryIssue[] }) {
   return items.length > 0 && (
@@ -72,7 +78,7 @@ function VariantCard({ variant, validation, projectId, onSaved }: {
               <option value="APPROVE" disabled={!canApprove}>Утвердить вариант</option>
             </select>
           </label>
-          <label>Проверяющий<input name="reviewer" required maxLength={200} /></label>
+          <label>Проверяющий<input name="reviewer" defaultValue={reviewerName()} required maxLength={200} /></label>
           <label>Основание решения<textarea name="rationale" required maxLength={2000} /></label>
           <button type="submit" className="secondary-button" disabled={decision === 'APPROVE' && !canApprove}>
             {busy ? 'Сохранение…' : 'Сохранить решение'}
@@ -90,6 +96,8 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
   const [coreSmarts, setCoreSmarts] = useState('')
   const [unifiedSeries, setUnifiedSeries] = useState('')
   const [notice, setNotice] = useState('')
+  const [rules, setRules] = useState<MarkushSettings>({})
+  const [expertSeries, setExpertSeries] = useState<NonNullable<AnalysisSettings['series']>>([])
   const analysis = workspace.analysis
   const series = analysis?.series.find((item) => item.name === selection.series)
 
@@ -100,14 +108,21 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
 
   return (
     <div className="content-stack">
+      <ChemistryHistory projectId={projectId} disabled={workspace.busy} onSelect={(analysisId, runId) => {
+        setSelection({ series: '', core: '' }); workspace.restore(analysisId, runId)
+      }} />
       <section className="panel content-stack">
         <h2>Химический анализ</h2>
         <p>Анализ использует подтверждённые структуры и связи текущего запуска сопоставления.</p>
         <form className="content-stack" onSubmit={(event) => {
           event.preventDefault()
           const form = new FormData(event.currentTarget)
-          const settings: AnalysisSettings = {}
-          if (coreSmarts.trim() && analysis) {
+          const settings: AnalysisSettings = analysisSettings(form)
+          if (expertSeries.length) {
+            settings.series = expertSeries.map((item) => ({ ...item, name: item.name.trim(),
+              compound_ids: item.compound_ids.map((id) => id.trim()).filter(Boolean), core_smarts: item.core_smarts?.trim() || undefined,
+              reviewer_id: item.reviewer_id.trim(), rationale: item.rationale.trim() }))
+          } else if (coreSmarts.trim() && analysis) {
             settings.series = [{
               name: unifiedSeries.trim(),
               compound_ids: [...new Set(analysis.series.flatMap((item) => item.compound_ids))],
@@ -127,6 +142,8 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
               <input required={!!coreSmarts.trim()} value={unifiedSeries} maxLength={200} onChange={(event) => setUnifiedSeries(event.target.value)} />
             </label>
             <p className="muted">Оставьте поле пустым для автоматической группировки.</p>
+            <AnalysisOptions />
+            <ExpertSeriesOptions value={expertSeries} onChange={setExpertSeries} />
             {analysis && <details>
               <summary>Экспертное уточнение каркаса</summary>
               <label>Каркас серии в формате SMARTS
@@ -134,7 +151,7 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
               </label>
               <p className="muted">Каркас применяется к подтверждённым соединениям текущего анализа.</p>
               {!!coreSmarts.trim() && <>
-                <label>Проверяющий каркас<input name="coreReviewer" required maxLength={200} /></label>
+                <label>Проверяющий каркас<input name="coreReviewer" defaultValue={reviewerName()} required maxLength={200} /></label>
                 <label>Основание выбора каркаса<textarea name="coreRationale" required maxLength={2000} /></label>
               </>}
             </details>}
@@ -151,7 +168,7 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
           <form className="content-stack" onSubmit={(event) => {
             event.preventDefault()
             setNotice('')
-            void workspace.start('markush', selection.series, selection.core)
+            void workspace.start('markush', selection.series, selection.core, undefined, cleanRules(rules))
           }}>
             <fieldset disabled={workspace.busy}>
               <label>Химическая серия
@@ -173,6 +190,7 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
                   </select>
                 </label>
               </>}
+              <MarkushOptions value={rules} onChange={setRules} />
               <button type="submit" className="secondary-button" disabled={!series}>Сформировать и проверить варианты</button>
             </fieldset>
           </form>
@@ -183,6 +201,7 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
       )}
       {workspace.variants && <section className="panel content-stack">
         <h2>Результаты генерации</h2>
+        {!workspace.validation && <button type="button" className="secondary-button" disabled={workspace.busy} onClick={() => void workspace.validate()}>Проверить опубликованные варианты</button>}
         <Issues items={workspace.variants.issues} />
         {!workspace.variants.variants.length && <p>Варианты не сформированы. Проверьте замечания, выбранную серию и каркас.</p>}
       </section>}
@@ -190,12 +209,17 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
         <h2>Проверка формул</h2><p>{workspace.validation.status}</p>
         <Issues items={workspace.validation.issues} />
       </section>}
+      {workspace.validation && workspace.variants && workspace.workflow.markushRunId && <FormulaSetReview
+        key={`${workspace.workflow.markushRunId}-${workspace.validation.review_version}`}
+        projectId={projectId} runId={workspace.workflow.markushRunId} variants={workspace.variants.variants}
+        report={workspace.validation} onSaved={onSaved} />}
       {workspace.variants && [...workspace.variants.variants].sort((first, second) => {
         const risk = (id: string) => workspace.validation?.variants.find((item) => item.variant_id === id)?.risk?.level ?? 'MEDIUM'
         return riskOrder[risk(first.id)] - riskOrder[risk(second.id)]
       }).map((variant) => (
         <VariantCard key={`${variant.id}-${workspace.validation?.review_version ?? 'pending'}`} variant={variant} validation={workspace.validation} projectId={projectId} onSaved={onSaved} />
       ))}
+      <KnowledgeSearch projectId={projectId} purpose="MARKUSH" />
     </div>
   )
 }

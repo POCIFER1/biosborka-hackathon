@@ -25,7 +25,7 @@ from backend.app.discovery_review_types import DiscoveryReviewInput
 from backend.app import discovery_reviews
 from backend.app.intake import Intake, require_project
 from backend.app.knowledge import enqueue_context, published_context
-from backend.app.knowledge_types import ContextBundle, ContextRequest
+from backend.app.knowledge_types import ContextBundle, ContextRequest, CorpusInput
 from backend.app.markush import STAGE as MARKUSH_STAGE
 from backend.app.markush import enqueue_markush
 from backend.app.markush_review import ReviewInput, ReviewOutput, review_state, save_review
@@ -44,6 +44,9 @@ from backend.app.patent_exports import (
 )
 from backend.app.patent_types import DraftEdit, DraftRequest
 from backend.app.storage import LocalStorage
+from backend.app.workspace import (
+    WorkspaceUpdate, archive_source, archived_ids, project_output, update_workspace,
+)
 
 
 class ProjectInput(BaseModel):
@@ -69,6 +72,7 @@ class SourceOutput(BaseModel):
     sha256: str
     media_type: str
     parse_status: str
+    archived: bool = False
 
 
 class RunInput(BaseModel):
@@ -166,13 +170,66 @@ def create_app(
             response.status_code = 200
         return source
 
+    @app.get("/projects/{project_id}")
+    def project_details(project_id: UUID):
+        with sessions() as db:
+            return project_output(require_project(db, project_id))
+
+    @app.patch("/projects/{project_id}")
+    def project_settings(project_id: UUID, body: WorkspaceUpdate):
+        with sessions.begin() as db:
+            return update_workspace(db, project_id, body)
+
+    @app.delete("/projects/{project_id}/files/{source_id}", response_model=SourceOutput)
+    def remove_file(project_id: UUID, source_id: UUID):
+        with sessions.begin() as db:
+            source = archive_source(db, project_id, source_id, True)
+            return SourceOutput.model_validate(source).model_copy(update={"archived": True})
+
+    @app.post("/projects/{project_id}/files/{source_id}/restore", response_model=SourceOutput)
+    def restore_file(project_id: UUID, source_id: UUID):
+        with sessions.begin() as db:
+            return archive_source(db, project_id, source_id, False)
+
     @app.get("/projects/{project_id}/files", response_model=list[SourceOutput])
-    def files(project_id: UUID):
+    def files(project_id: UUID, include_archived: bool = False):
+        with sessions() as db:
+            hidden = archived_ids(require_project(db, project_id).config)
+            rows = db.scalars(select(SourceFile).filter_by(
+                project_id=project_id
+            ).order_by(SourceFile.original_name, SourceFile.version))
+            return [SourceOutput.model_validate(row).model_copy(update={"archived": str(row.id) in hidden})
+                    for row in rows if include_archived or str(row.id) not in hidden]
+
+    @app.get("/projects/{project_id}/runs", response_model=list[RunOutput])
+    def project_runs(project_id: UUID, stage: str | None = None,
+                     offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
         with sessions() as db:
             require_project(db, project_id)
-            return list(db.scalars(select(SourceFile).filter_by(
-                project_id=project_id
-            ).order_by(SourceFile.original_name, SourceFile.version)))
+            query = select(Job).filter_by(project_id=project_id)
+            if stage:
+                query = query.filter_by(stage=stage)
+            return list(db.scalars(query.order_by(Job.created_at.desc(), Job.id).offset(offset).limit(limit)))
+
+    @app.get("/projects/{project_id}/knowledge-corpora")
+    def knowledge_corpora(project_id: UUID):
+        from backend.app.db import KnowledgeCorpus
+        from backend.app.knowledge_corpus import corpus_version
+        with sessions() as db:
+            require_project(db, project_id)
+            rows = db.scalars(select(KnowledgeCorpus).where(
+                (KnowledgeCorpus.project_id == project_id) | KnowledgeCorpus.project_id.is_(None),
+            ).order_by(KnowledgeCorpus.name, KnowledgeCorpus.version))
+            return [corpus_version(row) for row in rows]
+
+    @app.post("/projects/{project_id}/knowledge-corpora", status_code=201)
+    def add_knowledge_corpus(project_id: UUID, body: CorpusInput):
+        from backend.app.knowledge_corpus import import_corpus
+        if body.project_id != project_id:
+            raise Problem("CORPUS_PROJECT_MISMATCH", "Import into the selected project", 422)
+        with sessions.begin() as db:
+            require_project(db, project_id, lock=True)
+            return import_corpus(db, body)
 
     @app.post("/projects/{project_id}/runs", status_code=202, response_model=RunOutput)
     def enqueue(project_id: UUID, body: RunInput, response: Response):

@@ -1,3 +1,4 @@
+import { reviewerName } from '../api/profile'
 import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import {
@@ -13,7 +14,7 @@ type Preparation = ReturnType<typeof usePreparation>
 function ReviewerFields() {
   return (
     <>
-      <label>Проверяющий<input name="reviewer" required maxLength={200} /></label>
+      <label>Проверяющий<input name="reviewer" defaultValue={reviewerName()} required maxLength={200} /></label>
       <label>Основание решения<textarea name="rationale" required maxLength={4000} /></label>
     </>
   )

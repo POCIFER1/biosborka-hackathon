@@ -1,3 +1,4 @@
+import { reviewerName } from '../api/profile'
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError } from '../api/client'
 import { chemistry, type Validation, type MarkushDecision, type Variant, type FormulaMember } from '../api/chemistry'
@@ -8,7 +9,7 @@ import {
 } from '../api/patentCriteria'
 
 type Evidence = Validation['evidence']
-function CriteriaEditor({ value, onChange, evidence, names }: {
+export function CriteriaEditor({ value, onChange, evidence, names }: {
   value: CriteriaReview; onChange: (value: CriteriaReview) => void; evidence: Evidence
   names: Record<string, string>
 }) {
@@ -140,7 +141,7 @@ function CriteriaForm({ projectId, draft, report, variants, names, onSaved }: {
             <option value="APPROVE">Утвердить с оценкой критериев</option>
           </select>
         </label>
-        <label>Проверяющий критерии<input name="reviewer" required maxLength={200} /></label>
+        <label>Проверяющий критерии<input name="reviewer" defaultValue={reviewerName()} required maxLength={200} /></label>
         <label>Основание итогового решения<textarea name="rationale" required maxLength={2000} /></label>
         <button type="submit" className="secondary-button">{busy ? 'Сохранение…' : 'Сохранить экспертную оценку'}</button>
       </fieldset>

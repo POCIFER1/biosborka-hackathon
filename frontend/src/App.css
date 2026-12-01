@@ -501,6 +501,15 @@ progress::-moz-progress-bar {
   min-width: 0;
   gap: 18px;
 }
+.workspace-dialog { width: min(760px, calc(100vw - 32px)); max-height: 85dvh; overflow: auto; padding: 28px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: white; }
+.workspace-dialog::backdrop { background: rgb(15 23 42 / 35%); }
+.content-stack fieldset { min-width: 0; display: grid; gap: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 18px; }
+.content-stack label { display: grid; gap: 6px; }
+.content-stack label:has(> input[type='checkbox']) { display: flex; align-items: flex-start; gap: 8px; }
+.content-stack input:not([type='checkbox']), .content-stack select, .content-stack textarea { max-width: 100%; }
+.content-stack input:not([type='checkbox']), .content-stack select, .content-stack textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 6px; color: var(--text); background: white; font: inherit; }
+.content-stack textarea { min-height: 88px; resize: vertical; }
+.content-stack input:disabled, .content-stack select:disabled, .content-stack textarea:disabled { background: #f5f7fb; color: var(--muted); }
 
 .panel {
   padding: 28px;

@@ -5,9 +5,11 @@ type Props = {
   role: Role
   onRoleChange: (role: Role) => void
   onHome: () => void
+  onNotifications: () => void
+  onProfile: () => void
 }
 
-export default function AppHeader({ role, onRoleChange, onHome }: Props) {
+export default function AppHeader({ role, onRoleChange, onHome, onNotifications, onProfile }: Props) {
   return (
     <header className="app-header">
       <div className="header-left">
@@ -29,10 +31,10 @@ export default function AppHeader({ role, onRoleChange, onHome }: Props) {
       </div>
 
       <div className="header-actions">
-        <button type="button" className="icon-button" aria-label="Уведомления">
+        <button type="button" className="icon-button" aria-label="Уведомления" onClick={onNotifications}>
           <Bell aria-hidden="true" />
         </button>
-        <button type="button" className="avatar-button" aria-label="Профиль">
+        <button type="button" className="avatar-button" aria-label="Профиль" onClick={onProfile}>
           <UserCircle2 aria-hidden="true" />
         </button>
       </div>
