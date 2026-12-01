@@ -2,6 +2,8 @@ import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { chemistry, type AnalysisSettings, type ChemistryIssue, type Variant, type Validation } from '../api/chemistry'
 import { useChemistry } from '../hooks/useChemistry'
+import { riskOrder } from '../api/formulaRisk'
+import FormulaRisk from './FormulaRisk'
 
 function Issues({ items }: { items: ChemistryIssue[] }) {
   return items.length > 0 && (
@@ -45,6 +47,7 @@ function VariantCard({ variant, validation, projectId, onSaved }: {
   return (
     <article className="panel content-stack">
       <h2>Вариант {variant.level}</h2>
+      <FormulaRisk value={report?.risk} />
       <p>{variant.rationale}</p>
       <p>Каркас <code style={{ overflowWrap: 'anywhere' }}>{variant.model.mapped_core_smiles}</code></p>
       <dl>
@@ -187,7 +190,10 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
         <h2>Проверка формул</h2><p>{workspace.validation.status}</p>
         <Issues items={workspace.validation.issues} />
       </section>}
-      {workspace.variants?.variants.map((variant) => (
+      {workspace.variants && [...workspace.variants.variants].sort((first, second) => {
+        const risk = (id: string) => workspace.validation?.variants.find((item) => item.variant_id === id)?.risk?.level ?? 'MEDIUM'
+        return riskOrder[risk(first.id)] - riskOrder[risk(second.id)]
+      }).map((variant) => (
         <VariantCard key={`${variant.id}-${workspace.validation?.review_version ?? 'pending'}`} variant={variant} validation={workspace.validation} projectId={projectId} onSaved={onSaved} />
       ))}
     </div>

@@ -154,8 +154,11 @@ def list_drafts(db: Session, project_id: UUID, limit: int, offset: int) -> list[
 
 
 def get_draft(db: Session, project_id: UUID, draft_id: UUID, version: int | None) -> dict:
+    from backend.app.markush_risk import draft_formula_priorities
     row = draft_row(db, project_id, draft_id, version)
-    return {**row.payload, **draft_output(row, draft_status(db, row))}
+    status = draft_status(db, row)
+    return {**row.payload, **draft_output(row, status),
+            "formula_priorities": draft_formula_priorities(db, row, status)}
 
 
 def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -> dict:

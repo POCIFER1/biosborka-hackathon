@@ -1,6 +1,8 @@
 # PatentFlow frontend
 
-Локальный запуск интеграции с API.
+Общий запуск фронтенда, API и worker выполняется из корня проекта командой `.venv/bin/python scripts/dev.py` после первичной настройки из корневого README. Используется корневой `.env`.
+
+При отдельном запуске фронтенда выполните следующие шаги.
 
 1. Запустите backend по инструкции в корневом README.
 2. Создайте `frontend/.env.local` по `frontend/.env.example` и задайте тот же `CHIMRAR_API_TOKEN`, что у backend.

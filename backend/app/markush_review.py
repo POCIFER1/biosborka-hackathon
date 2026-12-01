@@ -130,12 +130,13 @@ def freshness_issues(db: Session, run: Job, revision: DatasetRevision) -> list[d
 
 
 def review_state(db: Session, project_id: UUID, run_id: UUID) -> dict:
+    from backend.app.markush_risk import prioritize_validation
     run = generation_run(db, project_id, run_id)
     report = report_for(db, run)
     history = [ReviewOutput.model_validate(row) for row in db.scalars(review_history(run))]
     issues = freshness_issues(db, run, input_revision(db, run))
     current = history[0] if history else None
-    return {
+    return prioritize_validation({
         **report.result, "project_id": project_id, "validation_id": report.id,
         "issues": [*report.result["issues"], *issues],
         "status": "STALE" if issues else report.result["status"],
@@ -144,7 +145,7 @@ def review_state(db: Session, project_id: UUID, run_id: UUID) -> dict:
             current.id if current and current.decision == "APPROVE" and not issues else None
         ),
         "reviews": history,
-    }
+    })
 
 
 def variant_for(db: Session, project_id: UUID, variant_id: UUID) -> MarkushVariant:

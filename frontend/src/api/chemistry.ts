@@ -1,4 +1,5 @@
 import type { CriteriaReview } from './patentCriteria'
+import type { FormulaRisk } from './formulaRisk'
 import type { ExpertHistoryEntry } from './reviews'
 import { request, type Run } from './client'
 
@@ -52,7 +53,7 @@ export type Validation = {
   review_version: number
   active_approval_id: string | null
   issues: ChemistryIssue[]
-  variants: { variant_id: string; passed: boolean; issues: ChemistryIssue[] }[]
+  variants: { variant_id: string; passed: boolean; issues: ChemistryIssue[]; risk?: FormulaRisk }[]
 }
 export type MarkushDecision = {
   decision: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES'

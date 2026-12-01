@@ -22,6 +22,7 @@ import { usePatentTasks } from './hooks/usePatentTasks'
 import ProjectHistory from './components/ProjectHistory'
 import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
+import DraftFormulaPriorities from './components/DraftFormulaPriorities'
 import ExpertTasks from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
 import { latestSourceIds, preparationMatchesFiles } from './api/preparation'
@@ -123,19 +124,22 @@ export default function App() {
                 discoveryRunId={preparation.context?.discoveryRunId}
               /> : <p className="muted">Загрузите материалы проекта, чтобы открыть его историю.</p>)}
               {page === 'markush' && (
-                preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? (
-                  <MarkushWorkspace
-                    key={preparation.context.runId}
-                    projectId={preparation.context.projectId}
-                    matchRunId={preparation.context.runId}
-                  />
-                ) : (
-                  <article className="panel">
-                    <h2>Подготовьте материалы</h2>
-                    <p>{!preparationCurrent && !preparation.busy ? 'Выберите материалы и запустите подготовку актуального набора на странице обзора.' : preparation.message}</p>
-                    <button type="button" className="secondary-button" onClick={() => setPage('issues')}>Открыть задачи</button>
-                  </article>
-                )
+                <div className="content-stack">
+                  {projectId && <DraftFormulaPriorities key={projectId} projectId={projectId} onOpenDraft={() => setPage('editor')} />}
+                  {preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? (
+                    <MarkushWorkspace
+                      key={preparation.context.runId}
+                      projectId={preparation.context.projectId}
+                      matchRunId={preparation.context.runId}
+                    />
+                  ) : (
+                    <article className="panel">
+                      <h2>Подготовьте материалы</h2>
+                      <p>{!preparationCurrent && !preparation.busy ? 'Выберите материалы и запустите подготовку актуального набора на странице обзора.' : preparation.message}</p>
+                      <button type="button" className="secondary-button" onClick={() => setPage('issues')}>Открыть задачи</button>
+                    </article>
+                  )}
+                </div>
               )}
               {(page === 'draft' || page === 'editor' || page === 'claims') && (
                 projectId ? <DraftWorkspace

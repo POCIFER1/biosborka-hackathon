@@ -1,4 +1,5 @@
 import { request, type Run } from './client'
+import type { FormulaRisk } from './formulaRisk'
 
 export type DraftSummary = {
   id: string
@@ -33,6 +34,7 @@ export type EnglishContent =
   | { kind: 'image'; caption: string; image_png: string }
 
 export type Draft = DraftSummary & {
+  formula_priorities?: { fact_id: string; variant_id: string | null; evidence_ids: string[]; uses: string[]; risk: FormulaRisk }[]
   english_content?: EnglishContent[]
   english_translations?: Record<string, { source: string; english: string }>
   project_id: string

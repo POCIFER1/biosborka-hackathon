@@ -497,6 +497,8 @@ progress::-moz-progress-bar {
 
 .content-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 18px;
 }
 
@@ -657,6 +659,7 @@ progress::-moz-progress-bar {
   }
 
   .sidebar {
+    min-width: 0;
     min-height: auto;
     padding: 16px;
     border-right: 0;
@@ -742,6 +745,15 @@ progress::-moz-progress-bar {
 }
 
 /* Dashboard typography */
+.formula-risk { display: inline-flex; align-self: flex-start; border: 1px solid; border-radius: 999px; padding: 6px 12px; font-size: 14px; font-weight: 600; }
+.formula-risk--low { color: #166534; background: #f0fdf4; border-color: #86efac; }
+.formula-risk--medium { color: #854d0e; background: #fefce8; border-color: #fde047; }
+.formula-risk--high { color: #991b1b; background: #fef2f2; border-color: #fca5a5; }
+.formula-risk-reasons { padding-left: 22px; overflow-wrap: anywhere; }
+.formula-risk-reasons li + li { margin-top: 6px; }
+.formula-structure { max-width: 100%; max-height: 340px; object-fit: contain; align-self: flex-start; }
+.formula-priorities select { max-width: 100%; }
+
 .stat-card__header h2 { font-size: 18px; font-weight: 600; }
 .stat-card .metric { font-size: clamp(28px, 2.4vw, 36px); font-weight: 600; letter-spacing: -0.025em; margin-top: 26px; line-height: 1.15; }
 .stat-card p { font-size: 15px; }
