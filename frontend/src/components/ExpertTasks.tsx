@@ -251,8 +251,8 @@ function MatchCard({ item, projectId, runId, onChanged }: {
   )
 }
 
-export default function ExpertTasks({ tasks, preparation }: {
-  tasks: Tasks; preparation: Preparation
+export default function ExpertTasks({ tasks, preparation, preparationCurrent }: {
+  tasks: Tasks; preparation: Preparation; preparationCurrent: boolean
 }) {
   const [message, setMessage] = useState('')
   const context = preparation.context
@@ -269,6 +269,7 @@ export default function ExpertTasks({ tasks, preparation }: {
   return (
     <section className="content-stack">
       <p className="muted">Замечания и экспертные решения по текущему набору материалов.</p>
+      {!preparationCurrent && !preparation.busy && <p role="status">Выберите материалы и запустите подготовку актуального набора на странице обзора.</p>}
 
         <button type="button" className="text-button" disabled={tasks.loading} onClick={() => tasks.refresh()}>Обновить задачи</button>
         {tasks.loading && <p role="status">Загрузка задач…</p>}

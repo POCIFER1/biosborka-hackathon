@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { readMaterialSelection, saveMaterialSelection, selectedMaterials } from '../api/materialSelection'
 import { api, type SourceFile } from '../api/client'
 
 const projectKey = 'patentflow.projectId'
@@ -6,6 +7,8 @@ const allowedExtensions = new Set(['sdf', 'csv', 'xlsx', 'docx', 'pdf', 'txt'])
 
 export function useMaterials() {
   const [files, setFiles] = useState<SourceFile[]>([])
+  const [excludedNames, setExcludedNames] = useState<string[]>([])
+  const [selectionError, setSelectionError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [loadError, setLoadError] = useState(false)
@@ -20,7 +23,17 @@ export function useMaterials() {
     setLoadError(false)
     try {
       projectId.current = localStorage.getItem(projectKey)
-      if (projectId.current) setFiles(await api.files(projectId.current))
+      if (projectId.current) {
+        const sources = await api.files(projectId.current)
+        setFiles(sources)
+        try {
+          setExcludedNames(readMaterialSelection(projectId.current))
+          setSelectionError(false)
+        } catch (error) {
+          setSelectionError(true)
+          setMessage(error instanceof Error ? error.message : 'Не удалось восстановить выбор материалов.')
+        }
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Не удалось получить материалы.')
       setLoadError(true)
@@ -73,5 +86,27 @@ export function useMaterials() {
     }
   }
 
-  return { files, busy, message, loadError, refresh, upload }
+  function updateSelection(next: string[]) {
+    if (locked.current || !projectId.current) return
+    try {
+      saveMaterialSelection(projectId.current, next)
+      setExcludedNames(next)
+      setSelectionError(false)
+      setMessage('')
+    } catch (error) {
+      setSelectionError(true)
+      setMessage(error instanceof Error ? error.message : 'Не удалось сохранить выбор материалов.')
+    }
+  }
+
+  return {
+    files, busy, message, loadError, selectionError, refresh, upload,
+    selectedFiles: selectionError ? [] : selectedMaterials(files, excludedNames),
+    selectAll: () => updateSelection([]),
+    clearSelection: () => updateSelection([...new Set(files.map((file) => file.original_name))]),
+    toggleSelection: (file: SourceFile, included: boolean) => updateSelection(
+      included ? excludedNames.filter((name) => name !== file.original_name) :
+        [...new Set([...excludedNames, file.original_name])],
+    ),
+  }
 }

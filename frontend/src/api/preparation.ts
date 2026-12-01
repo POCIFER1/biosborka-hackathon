@@ -6,6 +6,7 @@ export type Preparation = {
   runId: string
   phase: Phase
   needsReview: boolean
+  parseRunId?: string
   discoveryRunId?: string
   sourceIds?: string[]
 }
@@ -37,7 +38,7 @@ export async function advancePreparation(
     const parseId = run.result?.parse_run_id
     if (typeof parseId !== 'string') throw new Error('Сервер не вернул запуск разбора материалов.')
     return {
-      ...state, runId: parseId, phase: 'parse',
+      ...state, runId: parseId, parseRunId: parseId, phase: 'parse',
       needsReview: run.result?.status === 'NEEDS_REVIEW',
     }
   }

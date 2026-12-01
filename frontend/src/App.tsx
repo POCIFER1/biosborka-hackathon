@@ -16,6 +16,7 @@ import { pageTitle } from './data/navigation'
 import HeroPattern from './components/HeroPattern'
 import { roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import ExtractedRecords from './components/ExtractedRecords'
 import PatentTasks from './components/PatentTasks'
 import { usePatentTasks } from './hooks/usePatentTasks'
 import ProjectHistory from './components/ProjectHistory'
@@ -23,7 +24,7 @@ import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
 import ExpertTasks from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
-import { preparationMatchesFiles } from './api/preparation'
+import { latestSourceIds, preparationMatchesFiles } from './api/preparation'
 import { usePreparation } from './hooks/usePreparation'
 import { useMaterials } from './hooks/useMaterials'
 import type { SourceFile } from './api/client'
@@ -41,13 +42,13 @@ export default function App() {
   const [role, setRole] = useState<Role>('chemist')
   const [page, setPage] = useState<Page>('overview')
   const materials = useMaterials()
-  const { files } = materials
+  const { files, selectedFiles } = materials
   const projectId = files[0]?.project_id
   const preparation = usePreparation()
-  const preparationCurrent = preparationMatchesFiles(preparation.context, files)
+  const preparationCurrent = preparationMatchesFiles(preparation.context, selectedFiles)
 
   const content = roleContent[role]
-  const tasks = useExpertTasks(preparation.context, preparation.status)
+  const tasks = useExpertTasks(preparation.context, preparationCurrent || preparation.busy ? preparation.status : 'idle')
   const patentTasks = usePatentTasks(projectId, role === 'patent' && (page === 'overview' || page === 'issues'))
   const openIssues = role === 'chemist' ? tasks.count : patentTasks.tasks.length
   const progress = role === 'chemist' ? tasks.progress : patentTasks.progress
@@ -71,7 +72,7 @@ export default function App() {
         setPage('markush')
         return
       }
-      void preparation.start(files)
+      void preparation.start(selectedFiles)
       return
     }
     setPage('draft')
@@ -89,13 +90,13 @@ export default function App() {
             <OverviewScreen
               role={role}
               content={content}
-              files={files}
+              files={selectedFiles}
               openIssues={openIssues}
               progress={progress}
               patentWorkspace={patentTasks}
               preparation={preparation}
               preparationCurrent={preparationCurrent}
-              materialsBusy={materials.busy || materials.loadError}
+              materialsBusy={materials.busy || materials.loadError || materials.selectionError}
               onPrimaryAction={openPrimaryAction}
               onSecondaryAction={openSecondaryAction}
               onOpenIssues={() => setPage('issues')}
@@ -108,9 +109,9 @@ export default function App() {
               </button>
               <h1 className="subpage-title">{pageTitle(role, page)}</h1>
 
-              {page === 'materials' && <MaterialsUpload materials={materials} />}
+              {page === 'materials' && <MaterialsUpload materials={materials} processing={preparation.busy} preparation={preparation.context} />}
               {page === 'issues' && (
-                role === 'chemist' ? <ExpertTasks tasks={tasks} preparation={preparation} /> : <PatentTasks
+                role === 'chemist' ? <ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} /> : <PatentTasks
                   workspace={patentTasks}
                   onOpenDraft={(draftId) => { patentTasks.select(draftId); setPage('draft') }}
                 />
@@ -131,7 +132,7 @@ export default function App() {
                 ) : (
                   <article className="panel">
                     <h2>Подготовьте материалы</h2>
-                    <p>{preparation.message || 'Загрузите материалы и запустите их обработку на странице обзора.'}</p>
+                    <p>{!preparationCurrent && !preparation.busy ? 'Выберите материалы и запустите подготовку актуального набора на странице обзора.' : preparation.message}</p>
                     <button type="button" className="secondary-button" onClick={() => setPage('issues')}>Открыть задачи</button>
                   </article>
                 )
@@ -190,8 +191,8 @@ function OverviewScreen({
   onOpenMaterials,
 }: OverviewProps) {
   const progressTotal = role === 'chemist' ? 4 : 2
-  const displayedProgress = role === 'chemist' ? preparation.completed * 25 : progress
-  const progressCount = role === 'chemist' ? preparation.completed : Math.round(progress / 100 * progressTotal)
+  const displayedProgress = role === 'chemist' ? (preparationCurrent ? preparation.completed * 25 : 0) : progress
+  const progressCount = role === 'chemist' ? (preparationCurrent ? preparation.completed : 0) : Math.round(progress / 100 * progressTotal)
 
   return (
     <section className="overview-screen">
@@ -220,7 +221,7 @@ function OverviewScreen({
             </button>
           </div>
           {role === 'chemist' && preparation.message && (
-            <p role="status">{preparation.status === 'ready' && !preparationCurrent ? 'Материалы изменились. Запустите подготовку актуального набора.' : preparation.message}</p>
+            <p role="status">{!materialsBusy && preparation.context && !preparationCurrent && !preparation.busy ? 'Выбор материалов или их версии изменились. Запустите подготовку актуального набора.' : preparation.message}</p>
           )}
           {role === 'chemist' && preparation.canReconnect && (
             <button type="button" className="text-button" onClick={preparation.reconnect}>
@@ -252,7 +253,7 @@ function OverviewScreen({
             <h2>{role === 'chemist' ? 'Исходные материалы' : 'Черновик заявки'}</h2>
           </div>
           <strong className="metric">{role === 'chemist' ? `${files.length} файлов` : patentWorkspace.draft ? `Версия ${patentWorkspace.draft.version}` : '—'}</strong>
-          <p>{role === 'chemist' ? 'Загружено в проект' : patentWorkspace.loading ? 'Загрузка черновика…' : patentWorkspace.draft?.document_title ?? 'Разделы, притязания и версии'}</p>
+          <p>{role === 'chemist' ? 'Выбрано для обработки' : patentWorkspace.loading ? 'Загрузка черновика…' : patentWorkspace.draft?.document_title ?? 'Разделы, притязания и версии'}</p>
           <button type="button" className="text-button" onClick={onOpenMaterials}>
             {role === 'chemist' ? 'К материалам' : 'Открыть'} <ArrowRight aria-hidden="true" />
           </button>
@@ -272,9 +273,16 @@ function OverviewScreen({
   )
 }
 
-function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMaterials> }) {
+function MaterialsUpload({ materials, processing, preparation }: {
+  materials: ReturnType<typeof useMaterials>; processing: boolean; preparation: ReturnType<typeof usePreparation>['context']
+}) {
   const inputRef = useRef<HTMLInputElement>(null)
-  const { files, busy, message, loadError, upload, refresh } = materials
+  const [inspectedId, setInspectedId] = useState<string | null>(null)
+  const { files, selectedFiles, busy, message, loadError, selectionError, upload, refresh } = materials
+  const latest = new Set(latestSourceIds(files))
+  const selectedIds = new Set(selectedFiles.map((file) => file.id))
+  const selectionDisabled = busy || processing || loadError
+  const inspected = files.find((file) => file.id === inspectedId)
 
   return (
     <div className="content-stack">
@@ -320,6 +328,15 @@ function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMateri
 
       <section className="panel file-list-panel">
         <h2>Загруженные документы</h2>
+        {!!files.length && <>
+          <p className="muted">Отметьте файлы для обработки. Используются последние версии выбранных документов.</p>
+          <p role="status">Выбрано {selectedFiles.length} из {latest.size} документов.</p>
+          <div className="hero-actions">
+            <button type="button" className="text-button" disabled={selectionDisabled} onClick={materials.selectAll}>Выбрать все</button>
+            <button type="button" className="text-button" disabled={selectionDisabled || selectionError} onClick={materials.clearSelection}>Снять выбор</button>
+          </div>
+          {processing && <p className="muted">Обрабатывается закреплённый набор файлов. Выбор доступен после завершения.</p>}
+        </>}
         {!files.length ? (
           <p className="muted">{busy ? 'Загрузка списка материалов…' : loadError ? 'Список материалов недоступен.' : 'Пока нет загруженных файлов.'}</p>
         ) : (
@@ -327,10 +344,21 @@ function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMateri
             {files.map((file) => (
               <div className="file-row" key={file.id}>
                 <div>
-                  <strong>{file.original_name}</strong>
+                  {latest.has(file.id) ? <label>
+                    <input type="checkbox" checked={selectedIds.has(file.id)}
+                      disabled={selectionDisabled || selectionError}
+                      onChange={(event) => materials.toggleSelection(file, event.target.checked)}
+                      aria-label={`Обрабатывать ${file.original_name}, версия ${file.version}`} />
+                    <strong>{file.original_name}</strong>
+                  </label> : <strong>{file.original_name}</strong>}
                   <small>
-                    {file.original_name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)} · Версия {file.version}
+                    {file.original_name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)} · Версия {file.version}{latest.has(file.id) ? '' : ' · Предыдущая версия'}
                   </small>
+                  <button type="button" className="text-button" disabled={!preparation}
+                    onClick={() => setInspectedId(file.id)}
+                    aria-label={`Открыть результаты разбора ${file.original_name}, версия ${file.version}`}>
+                    Открыть результаты разбора
+                  </button>
                 </div>
                 <button
                   type="button"
@@ -346,6 +374,11 @@ function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMateri
           </div>
         )}
       </section>
+      {inspected && preparation && <ExtractedRecords
+        key={`${inspected.id}-${preparation.runId}`}
+        file={inspected}
+        context={preparation}
+      />}
     </div>
   )
 }
