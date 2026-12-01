@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { chemistry } from '../api/chemistry'
 import { drafts, editableBlock, documentText, type Draft, type DraftBlock } from '../api/drafts'
+import PatentCriteriaReview from './PatentCriteriaReview'
 import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
 
@@ -99,6 +100,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
   projectId: string; matchRunId?: string; mode: 'draft' | 'editor' | 'claims'
 }) {
   const workspace = useDrafts(projectId)
+  const [criteriaNotice, setCriteriaNotice] = useState('')
   const [editing, setEditing] = useState(false)
   const [approvalId, setApprovalId] = useState<string | null>(null)
   const [approvalMessage, setApprovalMessage] = useState('')
@@ -134,6 +136,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
         <h2>Черновики проекта</h2>
         <button type="button" className="text-button" disabled={workspace.busy} onClick={() => { workspace.refresh(); setRevision((value) => value + 1) }}>Обновить состояние</button>
         {workspace.message && <p role="status">{workspace.message}</p>}
+        {criteriaNotice && <p role="status">{criteriaNotice}</p>}
         {!!workspace.items.length && <label>Черновик
           <select disabled={workspace.busy} value={workspace.selected ?? ''} onChange={(event) => workspace.select(event.target.value)}>
             <option value="" disabled>Выберите черновик</option>
@@ -168,6 +171,11 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
         </details>
       </section>
       {draft && <>
+        <PatentCriteriaReview key={`criteria-${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onSaved={() => {
+          setCriteriaNotice('Экспертная оценка сохранена. Состояние утверждения и черновика обновлено.')
+          setRevision((value) => value + 1)
+          workspace.refresh()
+        }} />
         <DraftExport key={`${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onStale={workspace.refresh} />
         <section className="panel content-stack">
           <h2>{draft.english_content ? draft.document_title ?? 'Patent application draft' : 'Черновик предыдущей версии'}</h2>

@@ -16,6 +16,8 @@ import { pageTitle } from './data/navigation'
 import HeroPattern from './components/HeroPattern'
 import { roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import PatentTasks from './components/PatentTasks'
+import { usePatentTasks } from './hooks/usePatentTasks'
 import ProjectHistory from './components/ProjectHistory'
 import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
@@ -46,8 +48,9 @@ export default function App() {
 
   const content = roleContent[role]
   const tasks = useExpertTasks(preparation.context, preparation.status)
-  const openIssues = role === 'chemist' ? tasks.count : 0
-  const progress = role === 'chemist' ? tasks.progress : 0
+  const patentTasks = usePatentTasks(projectId, role === 'patent' && (page === 'overview' || page === 'issues'))
+  const openIssues = role === 'chemist' ? tasks.count : patentTasks.tasks.length
+  const progress = role === 'chemist' ? tasks.progress : patentTasks.progress
 
   function switchRole(next: Role) {
     setRole(next)
@@ -89,6 +92,7 @@ export default function App() {
               files={files}
               openIssues={openIssues}
               progress={progress}
+              patentWorkspace={patentTasks}
               preparation={preparation}
               preparationCurrent={preparationCurrent}
               materialsBusy={materials.busy || materials.loadError}
@@ -106,7 +110,10 @@ export default function App() {
 
               {page === 'materials' && <MaterialsUpload materials={materials} />}
               {page === 'issues' && (
-                <ExpertTasks role={role} tasks={tasks} preparation={preparation} />
+                role === 'chemist' ? <ExpertTasks tasks={tasks} preparation={preparation} /> : <PatentTasks
+                  workspace={patentTasks}
+                  onOpenDraft={(draftId) => { patentTasks.select(draftId); setPage('draft') }}
+                />
               )}
               {page === 'history' && (projectId ? <ProjectHistory
                 key={projectId}
@@ -160,6 +167,7 @@ type OverviewProps = {
   materialsBusy: boolean
   openIssues: number
   progress: number
+  patentWorkspace: ReturnType<typeof usePatentTasks>
   onPrimaryAction: () => void
   onSecondaryAction: () => void
   onOpenIssues: () => void
@@ -175,6 +183,7 @@ function OverviewScreen({
   materialsBusy,
   openIssues,
   progress,
+  patentWorkspace,
   onPrimaryAction,
   onSecondaryAction,
   onOpenIssues,
@@ -221,13 +230,14 @@ function OverviewScreen({
         </div>
       </section>
 
+      {role === 'patent' && patentWorkspace.error && <p role="alert">{patentWorkspace.error}</p>}
       <div className="dashboard-grid">
         <article className="stat-card">
           <div className="stat-card__header">
             <span className="stat-icon"><ListChecks aria-hidden="true" /></span>
             <h2>Мои задачи</h2>
           </div>
-          <strong className="metric">{openIssues}</strong>
+          <strong className="metric">{role === 'patent' && (patentWorkspace.loading || patentWorkspace.error) ? '—' : openIssues}</strong>
           <p>Требуют внимания</p>
           <button type="button" className="text-button" onClick={onOpenIssues}>
             Открыть задачи <ArrowRight aria-hidden="true" />
@@ -241,8 +251,8 @@ function OverviewScreen({
             </span>
             <h2>{role === 'chemist' ? 'Исходные материалы' : 'Черновик заявки'}</h2>
           </div>
-          <strong className="metric">{role === 'chemist' ? `${files.length} файлов` : '—'}</strong>
-          <p>{role === 'chemist' ? 'Загружено в проект' : 'Разделы, притязания и версии'}</p>
+          <strong className="metric">{role === 'chemist' ? `${files.length} файлов` : patentWorkspace.draft ? `Версия ${patentWorkspace.draft.version}` : '—'}</strong>
+          <p>{role === 'chemist' ? 'Загружено в проект' : patentWorkspace.loading ? 'Загрузка черновика…' : patentWorkspace.draft?.document_title ?? 'Разделы, притязания и версии'}</p>
           <button type="button" className="text-button" onClick={onOpenMaterials}>
             {role === 'chemist' ? 'К материалам' : 'Открыть'} <ArrowRight aria-hidden="true" />
           </button>
@@ -251,11 +261,11 @@ function OverviewScreen({
         <article className="stat-card">
           <div className="stat-card__header">
             <span className="stat-icon"><CheckCircle2 aria-hidden="true" /></span>
-            <h2>{role === 'chemist' ? 'Подготовка материалов' : 'Прогресс проверки'}</h2>
+            <h2>{role === 'chemist' ? 'Подготовка материалов' : 'Проверка и принятие'}</h2>
           </div>
-          <strong className="metric">{displayedProgress}%</strong>
+          <strong className="metric">{role === 'patent' && (patentWorkspace.loading || patentWorkspace.error) ? '—' : `${displayedProgress}%`}</strong>
           <progress value={displayedProgress} max={100} aria-label="Прогресс проверки" />
-          <p>Выполнено {progressCount} из {progressTotal} {role === 'chemist' ? 'этапов' : 'задач'}</p>
+          <p>Выполнено {progressCount} из {progressTotal} этапов</p>
         </article>
       </div>
     </section>

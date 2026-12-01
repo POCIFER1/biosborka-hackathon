@@ -6,7 +6,6 @@ import {
 } from '../api/reviews'
 import type { useExpertTasks } from '../hooks/useExpertTasks'
 import type { usePreparation } from '../hooks/usePreparation'
-import type { Role } from '../types/project'
 
 type Tasks = ReturnType<typeof useExpertTasks>
 type Preparation = ReturnType<typeof usePreparation>
@@ -252,8 +251,8 @@ function MatchCard({ item, projectId, runId, onChanged }: {
   )
 }
 
-export default function ExpertTasks({ role, tasks, preparation }: {
-  role: Role; tasks: Tasks; preparation: Preparation
+export default function ExpertTasks({ tasks, preparation }: {
+  tasks: Tasks; preparation: Preparation
 }) {
   const [message, setMessage] = useState('')
   const context = preparation.context
@@ -270,7 +269,7 @@ export default function ExpertTasks({ role, tasks, preparation }: {
   return (
     <section className="content-stack">
       <p className="muted">Замечания и экспертные решения по текущему набору материалов.</p>
-      {role === 'patent' ? <p className="muted">Патентные задачи появятся после подготовки формул и черновика заявки.</p> : <>
+
         <button type="button" className="text-button" disabled={tasks.loading} onClick={() => tasks.refresh()}>Обновить задачи</button>
         {tasks.loading && <p role="status">Загрузка задач…</p>}
         {tasks.error && <p role="alert">{tasks.error}</p>}
@@ -295,7 +294,6 @@ export default function ExpertTasks({ role, tasks, preparation }: {
             </article>
           ))}
         </div>
-      </>}
     </section>
   )
 }

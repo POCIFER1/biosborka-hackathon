@@ -1,3 +1,4 @@
+import type { CriteriaReview } from './patentCriteria'
 import type { ExpertHistoryEntry } from './reviews'
 import { request, type Run } from './client'
 
@@ -36,8 +37,16 @@ export type Variant = {
   issues: ChemistryIssue[]
 }
 export type Variants = { variants: Variant[]; issues: ChemistryIssue[] }
+export type FormulaMember = { variant_id: string; uses: ('DESCRIPTION' | 'CLAIMS')[]; rationale: string }
+export type MarkushReview = ExpertHistoryEntry & {
+  decision: string
+  variant_id: string
+  criteria_reviews: Record<string, CriteriaReview> | null
+  formula_members: FormulaMember[] | null
+}
 export type Validation = {
-  reviews: (ExpertHistoryEntry & { decision: string; variant_id: string })[]
+  evidence: Record<string, { source_file_id: string; source_version: number; locator: Record<string, unknown> }>
+  reviews: MarkushReview[]
   validation_id: string
   status: string
   review_version: number
@@ -51,6 +60,10 @@ export type MarkushDecision = {
   validation_id: string
   reviewer_id: string
   rationale: string
+  additional_variant_ids?: string[]
+  formula_uses?: Record<string, ('DESCRIPTION' | 'CLAIMS')[]>
+  formula_rationales?: Record<string, string>
+  formula_criteria?: Record<string, CriteriaReview>
 }
 const post = (body?: unknown) => ({
   method: 'POST',
