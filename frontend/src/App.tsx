@@ -1,4 +1,4 @@
-import { useRef, useState, type Dispatch, type SetStateAction, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
@@ -19,14 +19,11 @@ import Sidebar, { pageTitle } from './components/Sidebar'
 import HeroPattern from './components/HeroPattern'
 import { changeHistory, demoIssues, roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import { useMaterials } from './hooks/useMaterials'
+import type { SourceFile } from './api/client'
 import './App.css'
 
-const allowedExtensions = new Set(['sdf', 'csv', 'xlsx', 'xls', 'docx', 'pdf', 'txt'])
-const acceptFiles = '.sdf,.csv,.xlsx,.xls,.docx,.pdf,.txt'
-
-function fileKey(file: File) {
-  return `${file.name}_${file.size}_${file.lastModified}`
-}
+const acceptFiles = '.sdf,.csv,.xlsx,.docx,.pdf,.txt'
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} Б`
@@ -38,7 +35,8 @@ export default function App() {
   const [role, setRole] = useState<Role>('chemist')
   const [page, setPage] = useState<Page>('overview')
   const [reviewed, setReviewed] = useState<string[]>([])
-  const [files, setFiles] = useState<File[]>([])
+  const materials = useMaterials()
+  const { files } = materials
 
   const content = roleContent[role]
   const issues = demoIssues.filter((issue) => issue.role === role)
@@ -99,7 +97,7 @@ export default function App() {
               </button>
               <h1 className="subpage-title">{pageTitle(role, page)}</h1>
 
-              {page === 'materials' && <MaterialsUpload files={files} setFiles={setFiles} />}
+              {page === 'materials' && <MaterialsUpload materials={materials} />}
               {page === 'issues' && (
                 <IssuesPage role={role} reviewed={reviewed} onToggleIssue={toggleIssue} />
               )}
@@ -149,7 +147,7 @@ type OverviewProps = {
     primaryAction: string
     secondaryAction: string
   }
-  files: File[]
+  files: SourceFile[]
   openIssues: number
   progress: number
   onPrimaryAction: () => void
@@ -236,39 +234,9 @@ function OverviewScreen({
   )
 }
 
-function MaterialsUpload({
-  files,
-  setFiles,
-}: {
-  files: File[]
-  setFiles: Dispatch<SetStateAction<File[]>>
-}) {
+function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMaterials> }) {
   const inputRef = useRef<HTMLInputElement>(null)
-  const [message, setMessage] = useState('')
-
-  function addFiles(incoming: File[]) {
-    const valid = incoming.filter((file) =>
-      allowedExtensions.has(file.name.split('.').pop()?.toLowerCase() ?? ''),
-    )
-    const invalid = incoming.filter((file) => !valid.includes(file))
-
-    setFiles((previous) => {
-      const used = new Set(previous.map(fileKey))
-      const additions = valid.filter((file) => {
-        const key = fileKey(file)
-        if (used.has(key)) return false
-        used.add(key)
-        return true
-      })
-      return [...previous, ...additions]
-    })
-
-    if (invalid.length) {
-      setMessage(`Не добавлено: ${invalid.map((file) => file.name).join(', ')}`)
-    } else {
-      setMessage('')
-    }
-  }
+  const { files, busy, message, loadError, upload, refresh } = materials
 
   return (
     <div className="content-stack">
@@ -277,15 +245,23 @@ function MaterialsUpload({
         <p className="muted">
           Добавьте структуры соединений, таблицы результатов и сопроводительные документы.
         </p>
-        <div className="upload-box">
+        <div
+          className="upload-box"
+          aria-busy={busy}
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => {
+            event.preventDefault()
+            void upload(Array.from(event.dataTransfer.files))
+          }}
+        >
           <div className="upload-box__icon">
             <Upload aria-hidden="true" />
           </div>
           <h3>Перетащите документы сюда</h3>
           <p>Или выберите файлы вручную</p>
-          <button type="button" className="primary-button" onClick={() => inputRef.current?.click()}>
+          <button type="button" className="primary-button" disabled={busy || loadError} onClick={() => inputRef.current?.click()}>
             <Plus aria-hidden="true" />
-            Выбрать файлы
+            {busy ? 'Загрузка…' : 'Выбрать файлы'}
           </button>
           <input
             ref={inputRef}
@@ -294,34 +270,36 @@ function MaterialsUpload({
             accept={acceptFiles}
             hidden
             onChange={(event) => {
-              addFiles(Array.from(event.target.files ?? []))
+              void upload(Array.from(event.target.files ?? []))
               event.target.value = ''
             }}
           />
-          <small>SDF · CSV · XLSX · XLS · DOCX · PDF · TXT</small>
+          <small>SDF · CSV · XLSX · DOCX · PDF · TXT</small>
         </div>
-        {message && <p className="upload-message">{message}</p>}
+        {message && <p className="upload-message" role="status" style={{ whiteSpace: 'pre-line' }}>{message}</p>}
+        {loadError && <button type="button" className="secondary-button" disabled={busy} onClick={() => void refresh()}>Повторить подключение</button>}
       </section>
 
       <section className="panel file-list-panel">
-        <h2>Выбранные документы</h2>
+        <h2>Загруженные документы</h2>
         {!files.length ? (
-          <p className="muted">Пока нет загруженных файлов.</p>
+          <p className="muted">{busy ? 'Загрузка списка материалов…' : loadError ? 'Список материалов недоступен.' : 'Пока нет загруженных файлов.'}</p>
         ) : (
           <div className="file-list">
             {files.map((file) => (
-              <div className="file-row" key={fileKey(file)}>
+              <div className="file-row" key={file.id}>
                 <div>
-                  <strong>{file.name}</strong>
+                  <strong>{file.original_name}</strong>
                   <small>
-                    {file.name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)}
+                    {file.original_name.split('.').pop()?.toUpperCase()} · {formatSize(file.size)} · Версия {file.version}
                   </small>
                 </div>
                 <button
                   type="button"
                   className="ghost-icon-button"
-                  onClick={() => setFiles((previous) => previous.filter((item) => fileKey(item) !== fileKey(file)))}
-                  aria-label={`Удалить ${file.name}`}
+                  disabled
+                  title="Удаление загруженных оригиналов пока недоступно"
+                  aria-label={`Удалить ${file.original_name}`}
                 >
                   <Trash2 aria-hidden="true" />
                 </button>
