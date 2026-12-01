@@ -173,7 +173,7 @@ function OverviewScreen({
 
   return (
     <section className="overview-screen">
-      <div className="breadcrumbs">‹ Проект 01</div>
+
 
       <section className="hero-card">
         <HeroPattern role={role} />

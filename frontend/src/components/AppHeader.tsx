@@ -1,4 +1,4 @@
-import { Bell, ChevronDown, FlaskConical, HelpCircle, Scale, UserCircle2 } from 'lucide-react'
+import { Bell, FlaskConical, Scale, UserCircle2 } from 'lucide-react'
 import type { Role } from '../types/project'
 
 type Props = {
@@ -14,11 +14,6 @@ export default function AppHeader({ role, onRoleChange, onHome }: Props) {
         <button type="button" className="brand" onClick={onHome} aria-label="PatentFlow — обзор">
           <span className="brand-mark" aria-hidden="true" />
           <span>PatentFlow</span>
-        </button>
-
-        <button type="button" className="project-chip">
-          Проект 01
-          <ChevronDown aria-hidden="true" />
         </button>
       </div>
 
@@ -36,9 +31,6 @@ export default function AppHeader({ role, onRoleChange, onHome }: Props) {
       <div className="header-actions">
         <button type="button" className="icon-button" aria-label="Уведомления">
           <Bell aria-hidden="true" />
-        </button>
-        <button type="button" className="icon-button" aria-label="Помощь">
-          <HelpCircle aria-hidden="true" />
         </button>
         <button type="button" className="avatar-button" aria-label="Профиль">
           <UserCircle2 aria-hidden="true" />
