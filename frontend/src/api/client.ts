@@ -9,6 +9,16 @@ export type SourceFile = {
   parse_status: string
 }
 
+export type Run = {
+  id: string
+  project_id: string
+  stage: string
+  status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+  attempts: number
+  result: Record<string, unknown> | null
+  error: { code: string; message: string; stage: string } | null
+}
+
 type Project = { id: string; name: string; status: string; config: Record<string, unknown> }
 
 export class ApiError extends Error {
@@ -20,11 +30,12 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/api${path}`, init)
   } catch {
+    if (init?.signal?.aborted) throw init.signal.reason
     throw new Error('Не удалось связаться с сервером. Проверьте подключение и повторите попытку.')
   }
   if (!response.ok) {
@@ -41,6 +52,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  startRun: (projectId: string, sourceIds: string[]) => request<Run>(`/projects/${projectId}/runs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source_ids: sourceIds }),
+  }),
+  run: (runId: string, signal?: AbortSignal) => request<Run>(`/runs/${runId}`, { signal }),
+  prepare: (runId: string, signal?: AbortSignal) =>
+    request<Run>(`/runs/${runId}/prepare`, { method: 'POST', signal }),
   createProject: () => request<Project>('/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

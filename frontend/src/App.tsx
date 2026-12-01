@@ -17,8 +17,11 @@ import {
 import AppHeader from './components/AppHeader'
 import Sidebar, { pageTitle } from './components/Sidebar'
 import HeroPattern from './components/HeroPattern'
-import { changeHistory, demoIssues, roleContent } from './data/demo'
+import { changeHistory, roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import ExpertTasks from './components/ExpertTasks'
+import { useExpertTasks } from './hooks/useExpertTasks'
+import { usePreparation } from './hooks/usePreparation'
 import { useMaterials } from './hooks/useMaterials'
 import type { SourceFile } from './api/client'
 import './App.css'
@@ -34,24 +37,18 @@ function formatSize(bytes: number) {
 export default function App() {
   const [role, setRole] = useState<Role>('chemist')
   const [page, setPage] = useState<Page>('overview')
-  const [reviewed, setReviewed] = useState<string[]>([])
   const materials = useMaterials()
   const { files } = materials
+  const preparation = usePreparation()
 
   const content = roleContent[role]
-  const issues = demoIssues.filter((issue) => issue.role === role)
-  const openIssues = issues.filter((issue) => !reviewed.includes(issue.id))
-  const progress = issues.length ? Math.round(((issues.length - openIssues.length) / issues.length) * 100) : 0
+  const tasks = useExpertTasks(preparation.context, preparation.status)
+  const openIssues = role === 'chemist' ? tasks.count : 0
+  const progress = role === 'chemist' ? tasks.progress : 0
 
   function switchRole(next: Role) {
     setRole(next)
     setPage('overview')
-  }
-
-  function toggleIssue(id: string) {
-    setReviewed((previous) =>
-      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
-    )
   }
 
   function openPrimaryAction() {
@@ -64,7 +61,7 @@ export default function App() {
 
   function openSecondaryAction() {
     if (role === 'chemist') {
-      setPage('editor')
+      void preparation.start(files)
       return
     }
     setPage('draft')
@@ -75,7 +72,7 @@ export default function App() {
       <AppHeader role={role} onRoleChange={switchRole} onHome={() => setPage('overview')} />
 
       <div className="workspace">
-        <Sidebar role={role} page={page} count={openIssues.length} onNavigate={setPage} />
+        <Sidebar role={role} page={page} count={openIssues} onNavigate={setPage} />
 
         <main className="main-content">
           {page === 'overview' ? (
@@ -83,8 +80,10 @@ export default function App() {
               role={role}
               content={content}
               files={files}
-              openIssues={openIssues.length}
+              openIssues={openIssues}
               progress={progress}
+              preparation={preparation}
+              materialsBusy={materials.busy || materials.loadError}
               onPrimaryAction={openPrimaryAction}
               onSecondaryAction={openSecondaryAction}
               onOpenIssues={() => setPage('issues')}
@@ -99,7 +98,7 @@ export default function App() {
 
               {page === 'materials' && <MaterialsUpload materials={materials} />}
               {page === 'issues' && (
-                <IssuesPage role={role} reviewed={reviewed} onToggleIssue={toggleIssue} />
+                <ExpertTasks role={role} tasks={tasks} preparation={preparation} />
               )}
               {page === 'history' && <HistoryPage />}
               {page === 'editor' && (
@@ -148,6 +147,8 @@ type OverviewProps = {
     secondaryAction: string
   }
   files: SourceFile[]
+  preparation: ReturnType<typeof usePreparation>
+  materialsBusy: boolean
   openIssues: number
   progress: number
   onPrimaryAction: () => void
@@ -160,6 +161,8 @@ function OverviewScreen({
   role,
   content,
   files,
+  preparation,
+  materialsBusy,
   openIssues,
   progress,
   onPrimaryAction,
@@ -167,7 +170,9 @@ function OverviewScreen({
   onOpenIssues,
   onOpenMaterials,
 }: OverviewProps) {
-  const progressTotal = role === 'chemist' ? 3 : 2
+  const progressTotal = role === 'chemist' ? 4 : 2
+  const displayedProgress = role === 'chemist' ? preparation.completed * 25 : progress
+  const progressCount = role === 'chemist' ? preparation.completed : Math.round(progress / 100 * progressTotal)
 
   return (
     <section className="overview-screen">
@@ -185,11 +190,24 @@ function OverviewScreen({
               {role === 'chemist' ? <Upload aria-hidden="true" /> : <ListChecks aria-hidden="true" />}
               {content.primaryAction}
             </button>
-            <button type="button" className="secondary-button" onClick={onSecondaryAction}>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={role === 'chemist' && (preparation.busy || materialsBusy || !files.length)}
+              onClick={onSecondaryAction}
+            >
               {role === 'chemist' ? <Play aria-hidden="true" /> : <FileText aria-hidden="true" />}
-              {content.secondaryAction}
+              {role === 'chemist' && preparation.busy ? 'Обработка…' : content.secondaryAction}
             </button>
           </div>
+          {role === 'chemist' && preparation.message && (
+            <p role="status">{preparation.message}</p>
+          )}
+          {role === 'chemist' && preparation.canReconnect && (
+            <button type="button" className="text-button" onClick={preparation.reconnect}>
+              Продолжить отслеживание
+            </button>
+          )}
         </div>
       </section>
 
@@ -223,11 +241,11 @@ function OverviewScreen({
         <article className="stat-card">
           <div className="stat-card__header">
             <span className="stat-icon"><CheckCircle2 aria-hidden="true" /></span>
-            <h2>Прогресс проверки</h2>
+            <h2>{role === 'chemist' ? 'Подготовка материалов' : 'Прогресс проверки'}</h2>
           </div>
-          <strong className="metric">{progress}%</strong>
-          <progress value={progress} max={100} aria-label="Прогресс проверки" />
-          <p>Выполнено {Math.round((progress / 100) * progressTotal)} из {progressTotal} задач</p>
+          <strong className="metric">{displayedProgress}%</strong>
+          <progress value={displayedProgress} max={100} aria-label="Прогресс проверки" />
+          <p>Выполнено {progressCount} из {progressTotal} {role === 'chemist' ? 'этапов' : 'задач'}</p>
         </article>
       </div>
     </section>
@@ -309,51 +327,6 @@ function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMateri
         )}
       </section>
     </div>
-  )
-}
-
-function IssuesPage({
-  role,
-  reviewed,
-  onToggleIssue,
-}: {
-  role: Role
-  reviewed: string[]
-  onToggleIssue: (id: string) => void
-}) {
-  const items = demoIssues.filter((issue) => issue.role === role)
-
-  return (
-    <section className="content-stack">
-      <p className="muted">
-        Здесь отображаются замечания ИИ, которые нужно проверить и обработать в рамках текущей роли.
-      </p>
-
-      <div className="issue-list">
-        {items.map((issue) => {
-          const done = reviewed.includes(issue.id)
-          return (
-            <article className="panel issue-card" key={issue.id}>
-              <div>
-                <span className={`priority priority--${issue.priority}`}>
-                  {issue.priority === 'high' ? 'Высокий приоритет' : 'Средний приоритет'}
-                </span>
-                <h2>{issue.title}</h2>
-                <p>{issue.source}</p>
-              </div>
-              <button
-                type="button"
-                className="secondary-button"
-                aria-pressed={done}
-                onClick={() => onToggleIssue(issue.id)}
-              >
-                {done ? 'Вернуть в список' : 'Отметить выполненной'}
-              </button>
-            </article>
-          )
-        })}
-      </div>
-    </section>
   )
 }
 
