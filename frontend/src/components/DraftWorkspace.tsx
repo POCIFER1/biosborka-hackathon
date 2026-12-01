@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { chemistry } from '../api/chemistry'
 import { drafts, editableBlock, documentText, type Draft, type DraftBlock } from '../api/drafts'
+import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
 
 function BlockEditor({ block, draft, projectId, onUpdated }: {
@@ -167,6 +168,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
         </details>
       </section>
       {draft && <>
+        <DraftExport key={`${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onStale={workspace.refresh} />
         <section className="panel content-stack">
           <h2>{draft.english_content ? draft.document_title ?? 'Patent application draft' : 'Черновик предыдущей версии'}</h2>
           <p>Версия {draft.version} · {draft.status}</p>

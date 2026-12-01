@@ -1199,7 +1199,8 @@ def test_patent_draft_worker_api_versions_and_stale_approval(setup):
     assert client.get(detail, params={"version": 1}).json() == original
     assert [item["version"] for item in client.get(listing).json()] == [2]
 
-    waiting = client.post(listing, json=request | {"language": "ru"}).json()["id"]
+    assert client.post(listing, json=request | {"language": "ru"}).status_code == 422
+    waiting = client.post(listing, json=request | {"request_revision": str(uuid4())}).json()["id"]
     assert client.post(decision_url, json=decision | {
         "decision": "REQUEST_CHANGES", "expected_version": 1,
     }).status_code == 201

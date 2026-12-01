@@ -291,8 +291,15 @@ class DraftWorker(Worker):
                     return translated
 
                 stages = load_synthesis_export(manifest, set(ids), self.storage, checkpoint)
+                from backend.app.patent_export_types import SynthesisExportIssue
+                try:
+                    dependencies = stage_dependencies(stages)
+                except SynthesisExportIssue as exc:
+                    # Preserve a readable draft while final export reports unresolved links.
+                    dependencies = {}
+                    payload["issues"].append({"code": exc.code, "source": exc.source})
                 payload["english_content"] = english_content(
-                    payload, transform, stages, stage_dependencies(stages))
+                    payload, transform, stages, dependencies)
                 # Also cover standalone claims/prose displayed in the editor.
                 for section in payload["sections"]:
                     for item in section["blocks"]:

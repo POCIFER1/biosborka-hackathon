@@ -9,17 +9,19 @@ import {
   Upload,
   Trash2,
   Plus,
-  History,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
-import Sidebar, { pageTitle } from './components/Sidebar'
+import Sidebar from './components/Sidebar'
+import { pageTitle } from './data/navigation'
 import HeroPattern from './components/HeroPattern'
-import { changeHistory, roleContent } from './data/demo'
+import { roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import ProjectHistory from './components/ProjectHistory'
 import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
 import ExpertTasks from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
+import { preparationMatchesFiles } from './api/preparation'
 import { usePreparation } from './hooks/usePreparation'
 import { useMaterials } from './hooks/useMaterials'
 import type { SourceFile } from './api/client'
@@ -40,6 +42,7 @@ export default function App() {
   const { files } = materials
   const projectId = files[0]?.project_id
   const preparation = usePreparation()
+  const preparationCurrent = preparationMatchesFiles(preparation.context, files)
 
   const content = roleContent[role]
   const tasks = useExpertTasks(preparation.context, preparation.status)
@@ -61,7 +64,7 @@ export default function App() {
 
   function openSecondaryAction() {
     if (role === 'chemist') {
-      if (preparation.status === 'ready') {
+      if (preparation.status === 'ready' && preparationCurrent) {
         setPage('markush')
         return
       }
@@ -87,6 +90,7 @@ export default function App() {
               openIssues={openIssues}
               progress={progress}
               preparation={preparation}
+              preparationCurrent={preparationCurrent}
               materialsBusy={materials.busy || materials.loadError}
               onPrimaryAction={openPrimaryAction}
               onSecondaryAction={openSecondaryAction}
@@ -104,9 +108,14 @@ export default function App() {
               {page === 'issues' && (
                 <ExpertTasks role={role} tasks={tasks} preparation={preparation} />
               )}
-              {page === 'history' && <HistoryPage />}
+              {page === 'history' && (projectId ? <ProjectHistory
+                key={projectId}
+                projectId={projectId}
+                matchRunId={preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
+                discoveryRunId={preparation.context?.discoveryRunId}
+              /> : <p className="muted">Загрузите материалы проекта, чтобы открыть его историю.</p>)}
               {page === 'markush' && (
-                preparation.status === 'ready' && preparation.context?.phase === 'match' ? (
+                preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? (
                   <MarkushWorkspace
                     key={preparation.context.runId}
                     projectId={preparation.context.projectId}
@@ -124,7 +133,7 @@ export default function App() {
                 projectId ? <DraftWorkspace
                   key={projectId}
                   projectId={projectId}
-                  matchRunId={preparation.status === 'ready' && preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
+                  matchRunId={preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
                   mode={page}
                 /> : <article className="panel"><h2>Материалы проекта недоступны</h2><p>{materials.busy ? 'Загрузка проекта…' : materials.message || 'Сначала загрузите материалы проекта.'}</p></article>
               )}
@@ -147,6 +156,7 @@ type OverviewProps = {
   }
   files: SourceFile[]
   preparation: ReturnType<typeof usePreparation>
+  preparationCurrent: boolean
   materialsBusy: boolean
   openIssues: number
   progress: number
@@ -161,6 +171,7 @@ function OverviewScreen({
   content,
   files,
   preparation,
+  preparationCurrent,
   materialsBusy,
   openIssues,
   progress,
@@ -196,11 +207,11 @@ function OverviewScreen({
               onClick={onSecondaryAction}
             >
               {role === 'chemist' ? <Play aria-hidden="true" /> : <FileText aria-hidden="true" />}
-              {role === 'chemist' && preparation.busy ? 'Обработка…' : role === 'chemist' && preparation.status === 'ready' ? 'К химическому анализу' : content.secondaryAction}
+              {role === 'chemist' && preparation.busy ? 'Обработка…' : role === 'chemist' && preparation.status === 'ready' && preparationCurrent ? 'К химическому анализу' : content.secondaryAction}
             </button>
           </div>
           {role === 'chemist' && preparation.message && (
-            <p role="status">{preparation.message}</p>
+            <p role="status">{preparation.status === 'ready' && !preparationCurrent ? 'Материалы изменились. Запустите подготовку актуального набора.' : preparation.message}</p>
           )}
           {role === 'chemist' && preparation.canReconnect && (
             <button type="button" className="text-button" onClick={preparation.reconnect}>
@@ -326,31 +337,5 @@ function MaterialsUpload({ materials }: { materials: ReturnType<typeof useMateri
         )}
       </section>
     </div>
-  )
-}
-
-function HistoryPage() {
-  return (
-    <section className="content-stack">
-      <p className="muted">История правок и действий по проекту. Здесь можно показывать версии и изменения после повторного анализа ИИ.</p>
-      <div className="history-list">
-        {changeHistory.map((item) => (
-          <article className="panel history-card" key={item.id}>
-            <div className="history-card__icon">
-              <History aria-hidden="true" />
-            </div>
-            <div className="history-card__body">
-              <div className="history-card__meta">
-                <strong>{item.title}</strong>
-                <span>{item.date}</span>
-              </div>
-              <p>
-                <b>{item.author}:</b> {item.description}
-              </p>
-            </div>
-          </article>
-        ))}
-      </div>
-    </section>
   )
 }

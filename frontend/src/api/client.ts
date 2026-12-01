@@ -30,7 +30,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   let response: Response
   try {
     response = await fetch(`/api${path}`, init)
@@ -48,6 +48,11 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (response.status === 403) message = 'Проверьте настройку токена API на сервере фронтенда.'
     throw new ApiError(response.status, message)
   }
+  return response
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init)
   return response.json() as Promise<T>
 }
 

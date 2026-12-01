@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type SourceFile } from '../api/client'
 import {
-  advancePreparation, phaseLabels,
+  advancePreparation, phaseLabels, latestSourceIds,
   type Preparation, type PreparationResult,
 } from '../api/preparation'
 
@@ -94,16 +94,17 @@ export function usePreparation() {
     try {
       const projectId = localStorage.getItem('patentflow.projectId')
       if (!projectId) throw new Error('Сначала загрузите материалы проекта.')
-      // Pin the latest registered version of each original for this preparation.
-      const latest = new Map<string, SourceFile>()
-      for (const file of files) {
-        if (file.project_id !== projectId) throw new Error('Обновите список материалов проекта.')
-        const previous = latest.get(file.original_name)
-        if (!previous || previous.version < file.version) latest.set(file.original_name, file)
+      if (files.some((file) => file.project_id !== projectId)) {
+        throw new Error('Обновите список материалов проекта.')
       }
-      const run = await api.startRun(projectId, Array.from(latest.values(), (file) => file.id))
-      const next: Preparation = { projectId, runId: run.id, phase: 'intake', needsReview: false }
+      const sourceIds = latestSourceIds(files)
+      const run = await api.startRun(projectId, sourceIds)
+      const next: Preparation = {
+        projectId, runId: run.id, phase: 'intake', needsReview: false, sourceIds,
+      }
       localStorage.setItem(storageKey, JSON.stringify(next))
+      setStatus('running')
+      setCompleted(0)
       setContext(next)
       setSession(next)
     } catch (error) {
@@ -120,6 +121,7 @@ export function usePreparation() {
     continueDiscovery: (projectId: string, runId: string) => {
       const next: Preparation = {
         projectId, runId, discoveryRunId: runId, phase: 'discovery', needsReview: false,
+        sourceIds: context?.projectId === projectId ? context.sourceIds : undefined,
       }
       localStorage.setItem(storageKey, JSON.stringify(next))
       setContext(next)

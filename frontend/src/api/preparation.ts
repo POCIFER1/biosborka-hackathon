@@ -1,4 +1,4 @@
-import { api, type Run } from './client'
+import { api, type Run, type SourceFile } from './client'
 
 export type Phase = 'intake' | 'discovery' | 'parse' | 'match'
 export type Preparation = {
@@ -7,6 +7,7 @@ export type Preparation = {
   phase: Phase
   needsReview: boolean
   discoveryRunId?: string
+  sourceIds?: string[]
 }
 
 export const phaseLabels: Record<Phase, string> = {
@@ -50,4 +51,19 @@ export async function advancePreparation(
     return { ...state, runId: matchId, phase: 'match' }
   }
   return 'ready'
+}
+
+export function latestSourceIds(files: SourceFile[]): string[] {
+  const latest = new Map<string, SourceFile>()
+  for (const file of files) {
+    const previous = latest.get(file.original_name)
+    if (!previous || previous.version < file.version) latest.set(file.original_name, file)
+  }
+  return [...latest.values()].map((file) => file.id).sort()
+}
+
+export function preparationMatchesFiles(context: Preparation | null, files: SourceFile[]): boolean {
+  const ids = latestSourceIds(files)
+  return !!context?.sourceIds && ids.length > 0 && ids.length === context.sourceIds.length &&
+    ids.every((id) => context.sourceIds?.includes(id))
 }

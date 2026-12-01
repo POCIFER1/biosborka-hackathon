@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import { chemistry, type Analysis, type Variants, type Validation } from '../api/chemistry'
+import { chemistry, type Analysis, type AnalysisSettings, type Variants, type Validation } from '../api/chemistry'
 
 type Kind = 'analysis' | 'markush' | 'validation'
 type Workflow = {
@@ -93,7 +93,7 @@ export function useChemistry(projectId: string, matchRunId: string) {
     return () => { controller.abort(); clearTimeout(timer) }
   }, [workflow, revision, projectId, save, restored.error])
 
-  async function start(kind: 'analysis' | 'markush', series = '', core = '') {
+  async function start(kind: 'analysis' | 'markush', series = '', core = '', settings?: AnalysisSettings) {
     if (busy || locked.current) return
     locked.current = true
     setBusy(true)
@@ -101,7 +101,7 @@ export function useChemistry(projectId: string, matchRunId: string) {
     try {
       if (kind === 'markush' && !workflow.analysisId) throw new Error('Сначала выполните химический анализ.')
       const run = kind === 'analysis'
-        ? await chemistry.analyze(projectId, matchRunId)
+        ? await chemistry.analyze(projectId, matchRunId, settings)
         : await chemistry.generate(projectId, workflow.analysisId!, series, core)
       const next = kind === 'analysis'
         ? { analysisId: run.id, pending: { id: run.id, kind } }

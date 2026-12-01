@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
-import { chemistry, type ChemistryIssue, type Variant, type Validation } from '../api/chemistry'
+import { chemistry, type AnalysisSettings, type ChemistryIssue, type Variant, type Validation } from '../api/chemistry'
 import { useChemistry } from '../hooks/useChemistry'
 
 function Issues({ items }: { items: ChemistryIssue[] }) {
@@ -84,6 +84,8 @@ function VariantCard({ variant, validation, projectId, onSaved }: {
 export default function MarkushWorkspace({ projectId, matchRunId }: { projectId: string; matchRunId: string }) {
   const workspace = useChemistry(projectId, matchRunId)
   const [selection, setSelection] = useState({ series: '', core: '' })
+  const [coreSmarts, setCoreSmarts] = useState('')
+  const [unifiedSeries, setUnifiedSeries] = useState('')
   const [notice, setNotice] = useState('')
   const analysis = workspace.analysis
   const series = analysis?.series.find((item) => item.name === selection.series)
@@ -98,11 +100,44 @@ export default function MarkushWorkspace({ projectId, matchRunId }: { projectId:
       <section className="panel content-stack">
         <h2>Химический анализ</h2>
         <p>Анализ использует подтверждённые структуры и связи текущего запуска сопоставления.</p>
-        <button type="button" className="primary-button" disabled={workspace.busy} onClick={() => {
+        <form className="content-stack" onSubmit={(event) => {
+          event.preventDefault()
+          const form = new FormData(event.currentTarget)
+          const settings: AnalysisSettings = {}
+          if (coreSmarts.trim() && analysis) {
+            settings.series = [{
+              name: unifiedSeries.trim(),
+              compound_ids: [...new Set(analysis.series.flatMap((item) => item.compound_ids))],
+              core_smarts: coreSmarts.trim(),
+              reviewer_id: String(form.get('coreReviewer')).trim(),
+              rationale: String(form.get('coreRationale')).trim(),
+            }]
+          } else if (unifiedSeries.trim()) {
+            settings.unified_series_name = unifiedSeries.trim()
+          }
           setSelection({ series: '', core: '' })
           setNotice('')
-          void workspace.start('analysis')
-        }}>{analysis ? 'Обновить химический анализ' : 'Выполнить химический анализ'}</button>
+          void workspace.start('analysis', '', '', settings)
+        }}>
+          <fieldset disabled={workspace.busy}>
+            <label>Единая серия, если соединения относятся к одному семейству
+              <input required={!!coreSmarts.trim()} value={unifiedSeries} maxLength={200} onChange={(event) => setUnifiedSeries(event.target.value)} />
+            </label>
+            <p className="muted">Оставьте поле пустым для автоматической группировки.</p>
+            {analysis && <details>
+              <summary>Экспертное уточнение каркаса</summary>
+              <label>Каркас серии в формате SMARTS
+                <input value={coreSmarts} onChange={(event) => setCoreSmarts(event.target.value)} maxLength={4000} />
+              </label>
+              <p className="muted">Каркас применяется к подтверждённым соединениям текущего анализа.</p>
+              {!!coreSmarts.trim() && <>
+                <label>Проверяющий каркас<input name="coreReviewer" required maxLength={200} /></label>
+                <label>Основание выбора каркаса<textarea name="coreRationale" required maxLength={2000} /></label>
+              </>}
+            </details>}
+            <button type="submit" className="primary-button">{analysis ? 'Обновить химический анализ' : 'Выполнить химический анализ'}</button>
+          </fieldset>
+        </form>
         <button type="button" className="text-button" disabled={workspace.busy} onClick={workspace.refresh}>Обновить состояние</button>
         {workspace.message && <p role="status">{workspace.message}</p>}
         {notice && <p role="status">{notice}</p>}

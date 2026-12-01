@@ -36,6 +36,7 @@ export type Draft = DraftSummary & {
   english_content?: EnglishContent[]
   english_translations?: Record<string, { source: string; english: string }>
   project_id: string
+  edit?: { editor_id: string; rationale: string; changed_block_ids: string[] }
   document_title?: string
   sections: { name: string; blocks: DraftBlock[] }[]
   claims: Claim[]

@@ -1,5 +1,16 @@
+import type { ExpertHistoryEntry } from './reviews'
 import { request, type Run } from './client'
 
+export type AnalysisSettings = {
+  unified_series_name?: string
+  series?: {
+    name: string
+    compound_ids: string[]
+    core_smarts: string
+    reviewer_id: string
+    rationale: string
+  }[]
+}
 export type ChemistryIssue = { code: string; remediation?: string; severity?: string }
 export type Analysis = {
   id: string
@@ -26,6 +37,7 @@ export type Variant = {
 }
 export type Variants = { variants: Variant[]; issues: ChemistryIssue[] }
 export type Validation = {
+  reviews: (ExpertHistoryEntry & { decision: string; variant_id: string })[]
   validation_id: string
   status: string
   review_version: number
@@ -47,8 +59,8 @@ const post = (body?: unknown) => ({
   }),
 })
 export const chemistry = {
-  analyze: (project: string, match: string) =>
-    request<Run>(`/projects/${project}/match-runs/${match}/analyze`, post()),
+  analyze: (project: string, match: string, settings?: AnalysisSettings) =>
+    request<Run>(`/projects/${project}/match-runs/${match}/analyze`, post(settings)),
   analysis: (project: string, id: string, signal?: AbortSignal) =>
     request<Analysis>(`/projects/${project}/analyses/${id}`, { signal }),
   generate: (project: string, analysis: string, series: string, core?: string) =>

@@ -15,7 +15,15 @@ export type DiscoveryAnswer = {
   option_id: string
   citation?: { context_id: string; quote: string }
 }
+export type ExpertHistoryEntry = {
+  id: string
+  version: number
+  reviewer_id: string
+  rationale: string
+  created_at: string
+}
 export type DiscoveryState = {
+  history: ExpertHistoryEntry[]
   run_id: string
   current_run_id: string
   current: boolean
@@ -42,6 +50,7 @@ export type Fragment = {
   evidence: { id: string; raw_excerpt: string | null; locator: Record<string, unknown> }
 }
 export type ReviewContext = ReviewCase & {
+  history: (ExpertHistoryEntry & { status: string })[]
   source: Fragment
   candidates: { status: string }[]
   candidate_records: Fragment[]
