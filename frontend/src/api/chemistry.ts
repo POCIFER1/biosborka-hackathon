@@ -1,0 +1,66 @@
+import { request, type Run } from './client'
+
+export type ChemistryIssue = { code: string; remediation?: string; severity?: string }
+export type Analysis = {
+  id: string
+  dataset_revision_id: string
+  warnings: ChemistryIssue[]
+  series: {
+    name: string
+    compound_ids: string[]
+    selected_core_id: string | null
+    cores: { core_id: string; smarts?: string }[]
+    warnings: ChemistryIssue[]
+  }[]
+}
+export type Variant = {
+  id: string
+  level: string
+  rationale: string
+  model: {
+    mapped_core_smiles: string
+    group_definitions: Record<string, string[]>
+    observed_combinations: Record<string, string>[]
+  }
+  issues: ChemistryIssue[]
+}
+export type Variants = { variants: Variant[]; issues: ChemistryIssue[] }
+export type Validation = {
+  validation_id: string
+  status: string
+  review_version: number
+  active_approval_id: string | null
+  issues: ChemistryIssue[]
+  variants: { variant_id: string; passed: boolean; issues: ChemistryIssue[] }[]
+}
+export type MarkushDecision = {
+  decision: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES'
+  expected_version: number
+  validation_id: string
+  reviewer_id: string
+  rationale: string
+}
+const post = (body?: unknown) => ({
+  method: 'POST',
+  ...(body === undefined ? {} : {
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }),
+})
+export const chemistry = {
+  analyze: (project: string, match: string) =>
+    request<Run>(`/projects/${project}/match-runs/${match}/analyze`, post()),
+  analysis: (project: string, id: string, signal?: AbortSignal) =>
+    request<Analysis>(`/projects/${project}/analyses/${id}`, { signal }),
+  generate: (project: string, analysis: string, series: string, core?: string) =>
+    request<Run>(`/projects/${project}/analyses/${analysis}/markush`, post({
+      series_name: series, ...(core ? { core_candidate_id: core } : {}),
+    })),
+  variants: (project: string, run: string, signal?: AbortSignal) =>
+    request<Variants>(`/projects/${project}/markush-variants?run_id=${encodeURIComponent(run)}`, { signal }),
+  validate: (project: string, run: string, signal?: AbortSignal) =>
+    request<Run>(`/projects/${project}/markush-runs/${run}/validation`, { ...post(), signal }),
+  validation: (project: string, run: string, signal?: AbortSignal) =>
+    request<Validation>(`/projects/${project}/markush-runs/${run}/validation`, { signal }),
+  decide: (project: string, variant: string, decision: MarkushDecision) =>
+    request(`/projects/${project}/markush-variants/${variant}/decision`, post(decision)),
+}

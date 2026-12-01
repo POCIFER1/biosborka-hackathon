@@ -12,13 +12,13 @@ import {
   Plus,
   History,
   Scale,
-  Hexagon,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
 import Sidebar, { pageTitle } from './components/Sidebar'
 import HeroPattern from './components/HeroPattern'
 import { changeHistory, roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import MarkushWorkspace from './components/MarkushWorkspace'
 import ExpertTasks from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
 import { usePreparation } from './hooks/usePreparation'
@@ -61,6 +61,10 @@ export default function App() {
 
   function openSecondaryAction() {
     if (role === 'chemist') {
+      if (preparation.status === 'ready') {
+        setPage('markush')
+        return
+      }
       void preparation.start(files)
       return
     }
@@ -109,11 +113,19 @@ export default function App() {
                 />
               )}
               {page === 'markush' && (
-                <PlaceholderPage
-                  icon={<Hexagon aria-hidden="true" />}
-                  title="Формулы Маркуша"
-                  description="Раздел для просмотра и проверки формул Маркуша, описания заместителей и связанных замечаний ИИ."
-                />
+                preparation.status === 'ready' && preparation.context?.phase === 'match' ? (
+                  <MarkushWorkspace
+                    key={preparation.context.runId}
+                    projectId={preparation.context.projectId}
+                    matchRunId={preparation.context.runId}
+                  />
+                ) : (
+                  <article className="panel">
+                    <h2>Подготовьте материалы</h2>
+                    <p>{preparation.message || 'Загрузите материалы и запустите их обработку на странице обзора.'}</p>
+                    <button type="button" className="secondary-button" onClick={() => setPage('issues')}>Открыть задачи</button>
+                  </article>
+                )
               )}
               {page === 'draft' && (
                 <PlaceholderPage
@@ -197,7 +209,7 @@ function OverviewScreen({
               onClick={onSecondaryAction}
             >
               {role === 'chemist' ? <Play aria-hidden="true" /> : <FileText aria-hidden="true" />}
-              {role === 'chemist' && preparation.busy ? 'Обработка…' : content.secondaryAction}
+              {role === 'chemist' && preparation.busy ? 'Обработка…' : role === 'chemist' && preparation.status === 'ready' ? 'К химическому анализу' : content.secondaryAction}
             </button>
           </div>
           {role === 'chemist' && preparation.message && (
