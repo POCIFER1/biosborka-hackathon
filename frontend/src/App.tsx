@@ -1,23 +1,22 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useRef, useState } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
   FileText,
   FolderOpen,
   ListChecks,
-  PenSquare,
   Play,
   Upload,
   Trash2,
   Plus,
   History,
-  Scale,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
 import Sidebar, { pageTitle } from './components/Sidebar'
 import HeroPattern from './components/HeroPattern'
 import { changeHistory, roleContent } from './data/demo'
 import type { Page, Role } from './types/project'
+import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
 import ExpertTasks from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
@@ -39,6 +38,7 @@ export default function App() {
   const [page, setPage] = useState<Page>('overview')
   const materials = useMaterials()
   const { files } = materials
+  const projectId = files[0]?.project_id
   const preparation = usePreparation()
 
   const content = roleContent[role]
@@ -105,13 +105,6 @@ export default function App() {
                 <ExpertTasks role={role} tasks={tasks} preparation={preparation} />
               )}
               {page === 'history' && <HistoryPage />}
-              {page === 'editor' && (
-                <PlaceholderPage
-                  icon={<PenSquare aria-hidden="true" />}
-                  title="Редактор заявки"
-                  description="Здесь можно разместить рабочий редактор текста заявки, быстрые правки и комментарии по структуре документа."
-                />
-              )}
               {page === 'markush' && (
                 preparation.status === 'ready' && preparation.context?.phase === 'match' ? (
                   <MarkushWorkspace
@@ -127,19 +120,13 @@ export default function App() {
                   </article>
                 )
               )}
-              {page === 'draft' && (
-                <PlaceholderPage
-                  icon={<FileText aria-hidden="true" />}
-                  title="Черновик заявки"
-                  description="Здесь можно показать структуру заявки, основные разделы и переход к полному редактору документа."
-                />
-              )}
-              {page === 'claims' && (
-                <PlaceholderPage
-                  icon={<Scale aria-hidden="true" />}
-                  title="Притязания"
-                  description="Раздел для проверки объема правовой охраны, формулировок независимых и зависимых притязаний."
-                />
+              {(page === 'draft' || page === 'editor' || page === 'claims') && (
+                projectId ? <DraftWorkspace
+                  key={projectId}
+                  projectId={projectId}
+                  matchRunId={preparation.status === 'ready' && preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
+                  mode={page}
+                /> : <article className="panel"><h2>Материалы проекта недоступны</h2><p>{materials.busy ? 'Загрузка проекта…' : materials.message || 'Сначала загрузите материалы проекта.'}</p></article>
               )}
             </section>
           )}
@@ -244,7 +231,7 @@ function OverviewScreen({
             <h2>{role === 'chemist' ? 'Исходные материалы' : 'Черновик заявки'}</h2>
           </div>
           <strong className="metric">{role === 'chemist' ? `${files.length} файлов` : '—'}</strong>
-          <p>{role === 'chemist' ? 'Загружено в проект' : 'Генерация пока не подключена'}</p>
+          <p>{role === 'chemist' ? 'Загружено в проект' : 'Разделы, притязания и версии'}</p>
           <button type="button" className="text-button" onClick={onOpenMaterials}>
             {role === 'chemist' ? 'К материалам' : 'Открыть'} <ArrowRight aria-hidden="true" />
           </button>
@@ -365,23 +352,5 @@ function HistoryPage() {
         ))}
       </div>
     </section>
-  )
-}
-
-function PlaceholderPage({
-  icon,
-  title,
-  description,
-}: {
-  icon: ReactNode
-  title: string
-  description: string
-}) {
-  return (
-    <article className="panel placeholder-panel">
-      <div className="placeholder-icon">{icon}</div>
-      <h2>{title}</h2>
-      <p>{description}</p>
-    </article>
   )
 }

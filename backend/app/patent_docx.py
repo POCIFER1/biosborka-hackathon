@@ -129,7 +129,7 @@ def document_content(payload: dict, language: str, stages: dict | None = None,
                             yield Figure(f"Source scheme {next(scheme_numbers)}",
                                          b64decode(item["image_png"], validate=True), source)
                 case "prose" | "abstract":
-                    yield Text(block["text"])
+                    yield Text(block["text"], source={"block_id": block["id"]})
                 case "formula" | "compound" as kind:
                     caption = (block["definition"]["caption"] if kind == "formula"
                                else block["caption"])

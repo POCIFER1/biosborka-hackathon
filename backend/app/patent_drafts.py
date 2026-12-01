@@ -52,6 +52,11 @@ def context_hashes(contexts: dict[str, ContextBundle]) -> dict[str, str]:
 
 def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
                   *, llm_version: str | None = None) -> Job:
+    from backend.app.patent_english import VERSION as ENGLISH_VERSION, require_english
+    if settings.language != "en":
+        raise problem("ENGLISH_DOCUMENT_REQUIRED", "Patent documents must be generated in English.", 422)
+    if settings.title:
+        require_english(settings.title)
     resolved = require_approved_markush(db, project_id, settings.approval_id)
     require_formula_depiction(resolved.model)
     for member in resolved.members:
@@ -65,7 +70,8 @@ def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
         ),
         "template_version": TEMPLATE_VERSION,
         "generation_version": "formula-sets-checkpoints-v1",
-        "llm_version": llm_version if settings.suggest_prose else None,
+        "llm_version": llm_version,
+        "english_rendering_version": ENGLISH_VERSION,
         "prompt_version": PROMPT_VERSION if settings.suggest_prose else None,
         "context_hashes": context_hashes(contexts_for(db, project_id, settings)),
     }
@@ -168,7 +174,12 @@ def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -
         if (len(set(replacement.fact_ids)) != len(replacement.fact_ids)
                 or not set(replacement.fact_ids) <= set(block["allowed_fact_ids"])):
             raise problem("DRAFT_INVALID_FACT_REFS", "Use the allowed facts for this block", 422)
+        from backend.app.patent_english import require_english
+        require_english(replacement.text)
         block.update(replacement.model_dump(), review_status="REVIEW_REQUIRED")
+    from backend.app.patent_english import update_english_block
+    for key in edit.blocks:
+        update_english_block(payload, editable[key])
     payload["edit"] = {"based_on_version": current.version, "editor_id": edit.editor_id,
                        "rationale": edit.rationale, "changed_block_ids": sorted(edit.blocks)}
     row = PatentDraft(id=current.id, version=current.version + 1, project_id=project_id,
@@ -198,6 +209,8 @@ def regenerate_block(db, project_id, draft_id, block_id, request):
         for index, item in enumerate(section["blocks"]):
             if item["id"] == block_id:
                 section["blocks"][index] = deepcopy(saved.payload)
+                from backend.app.patent_english import update_english_block
+                update_english_block(payload, section["blocks"][index])
                 found = True
     if not found:
         raise problem("DRAFT_BLOCK_NOT_FOUND", "Select a block from the current plan", 404)
@@ -261,6 +274,33 @@ class DraftWorker(Worker):
             payload = build_draft(approved.model, ids, str(approval.id), manifest, checked["coverage"],
                                   validation["evidence"], synthesis, settings, contexts, checkpoint,
                                   formula_members=approved.members, artifact_cache=saved.artifact)
+            if attempt.config.get("english_rendering_version"):
+                from hashlib import sha256
+                from backend.app.patent_english import english_content, translate_text
+                from backend.app.patent_synthesis_export import load_synthesis_export
+                from backend.app.synthesis_routes import stage_dependencies
+                translations = {}
+                translator = self.llm if (self.llm and self.llm.version == attempt.config["llm_version"]) else None
+
+                def transform(text):
+                    checkpoint()
+                    translated = translate_text(text, translator, saved.artifact, checkpoint)
+                    if translated != text:
+                        translations[sha256(text.encode()).hexdigest()] = {
+                            "source": text, "english": translated, "status": "REQUIRES_EXPERT_REVIEW"}
+                    return translated
+
+                stages = load_synthesis_export(manifest, set(ids), self.storage, checkpoint)
+                payload["english_content"] = english_content(
+                    payload, transform, stages, stage_dependencies(stages))
+                # Also cover standalone claims/prose displayed in the editor.
+                for section in payload["sections"]:
+                    for item in section["blocks"]:
+                        if item.get("text"):
+                            transform(item["text"])
+                for claim in payload["claims"]:
+                    transform(claim["text"])
+                payload["english_translations"] = translations
             payload = saved.materialize(payload)
             requested_model = attempt.config["llm_version"]
             if settings.suggest_prose:

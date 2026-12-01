@@ -6,6 +6,7 @@ from backend.app.knowledge_types import GUIDANCE_PROMPT
 from backend.app.knowledge_types import PROMPT_VERSION as GUIDANCE_VERSION
 from backend.app.parse_documents import PROMPT_VERSION
 from backend.app.automatic_documents import PROMPT as AUTO_PROMPT, PROMPT_VERSION as AUTO_VERSION
+from backend.app.patent_english import PROMPT as ENGLISH_PROMPT, VERSION as ENGLISH_VERSION
 from backend.app.patent_prose import PROMPT as DRAFT_PROMPT
 from backend.app.patent_prose import PROMPT_VERSION as DRAFT_VERSION
 
@@ -48,11 +49,14 @@ class OllamaExtractor:
 
     def extract(self, *, text: str, schema: dict, prompt_version: str) -> str:
         prompt = {PROMPT_VERSION: SYSTEM_PROMPT, GUIDANCE_VERSION: GUIDANCE_PROMPT,
-                  DRAFT_VERSION: DRAFT_PROMPT, AUTO_VERSION: AUTO_PROMPT}.get(prompt_version)
+                  DRAFT_VERSION: DRAFT_PROMPT, ENGLISH_VERSION: ENGLISH_PROMPT, AUTO_VERSION: AUTO_PROMPT}.get(prompt_version)
         if prompt is None:
             raise ValueError("Unrecognized extraction prompt")
         options = {"temperature": 0}
         timeout = 25
+        if prompt_version == ENGLISH_VERSION:
+            options.update(num_ctx=8192, num_predict=4096)
+            timeout = 55
         if prompt_version == AUTO_VERSION:
             options.update(num_ctx=8192, num_predict=4096)
             timeout = 55
@@ -60,7 +64,7 @@ class OllamaExtractor:
             options.update(num_ctx=4096 if len(text) <= 3500 else 12288, num_predict=1600)
             timeout = 55
         payload = _ollama_post(self.port, "/api/chat", {
-            "model": self.model, "stream": False, "think": prompt_version != AUTO_VERSION, "format": schema,
+            "model": self.model, "stream": False, "think": prompt_version not in {AUTO_VERSION, ENGLISH_VERSION}, "format": schema,
             "options": options,
             "messages": [
                 {"role": "system", "content": prompt},
