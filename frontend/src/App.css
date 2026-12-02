@@ -294,6 +294,8 @@
   border-radius: 8px;
   font-size: 16px;
   font-weight: 700;
+  line-height: 1.3;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .primary-button {
@@ -310,7 +312,67 @@
 .secondary-button {
   border: 1px solid var(--line-strong);
   background: #fff;
-  color: #152238;
+  color: var(--accent);
+}
+
+.primary-button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent), #000 9%); }
+.secondary-button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
+.primary-button:disabled { background: #e8edf5; color: #8794a8; cursor: not-allowed; box-shadow: none; }
+.secondary-button:disabled { background: #f7f9fc; border-color: #e1e7ef; color: #95a1b3; cursor: not-allowed; }
+.primary-button:focus-visible, .secondary-button:focus-visible, .text-button:focus-visible,
+.ghost-icon-button:focus-visible, .button-system summary:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--accent), transparent 70%);
+  outline-offset: 3px;
+}
+
+/* Shared actions on the materials and draft screens. */
+.material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+.material-actions > button { min-width: 240px; }
+.button-system .action-error { flex-basis: 100%; margin: 0; color: #b42318; font-size: 14px; }
+.section-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
+.section-heading h2 { margin: 0; }
+.button-system .hero-actions { margin-top: 0; gap: 12px; align-items: center; }
+.button-system .button--compact, .button-system .text-button, .button-system details > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  max-width: 100%;
+  padding: 10px 16px;
+  margin-top: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.button-system .text-button:hover:not(:disabled), .button-system details > summary:hover {
+  background: var(--accent-soft); border-color: var(--accent);
+}
+.button-system .text-button:disabled { background: #f7f9fc; border-color: #e1e7ef; color: #95a1b3; cursor: not-allowed; }
+.button-system details > summary { cursor: pointer; list-style: none; }
+.button-system details > summary::-webkit-details-marker { display: none; }
+.button-system details > summary::after {
+  content: ''; width: 7px; height: 7px; flex-shrink: 0; margin-left: 6px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg) translateY(-2px); transition: transform 150ms ease;
+}
+.button-system details[open] > summary { margin-bottom: 16px; background: var(--accent-soft); }
+.button-system details[open] > summary::after { transform: rotate(225deg) translate(-1px, -1px); }
+.button-system .document-summary-card { gap: 16px; }
+.document-summary-card > p { margin: 0; }
+.document-summary-card h2 { margin-bottom: 0; }
+.button-spinner { animation: button-spin 1s linear infinite; }
+@keyframes button-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .button-spinner { animation: none; } }
+@media (max-width: 600px) {
+  .material-actions > button { width: 100%; min-width: 0; padding: 12px 16px; }
+  .section-heading > button { width: 100%; }
 }
 
 .secondary-button[aria-pressed='true'] {

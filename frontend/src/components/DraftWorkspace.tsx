@@ -11,6 +11,7 @@ import AutomaticDraftActions from './AutomaticDraftActions'
 import PatentCriteriaReview from './PatentCriteriaReview'
 import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
+import { RefreshCw } from 'lucide-react'
 
 function BlockEditor({ block, draft, projectId, onUpdated }: {
   block: DraftBlock; draft: Draft; projectId: string; onUpdated: (draft: Draft) => void
@@ -139,10 +140,12 @@ export default function DraftWorkspace({ projectId, matchRunId, mode, onOpenTask
   }, [projectId, matchRunId, revision])
   const draft = workspace.draft
   return (
-    <div className="content-stack">
+    <div className="content-stack draft-workspace button-system">
       <section className="panel content-stack">
-        <h2>Черновики проекта</h2>
-        <button type="button" className="text-button" disabled={workspace.busy} onClick={() => { workspace.refresh(); setRevision((value) => value + 1) }}>Обновить состояние</button>
+        <div className="section-heading">
+          <h2>Черновики проекта</h2>
+          <button type="button" className="secondary-button button--compact" disabled={workspace.busy} onClick={() => { workspace.refresh(); setRevision((value) => value + 1) }}><RefreshCw aria-hidden="true" />Обновить состояние</button>
+        </div>
         {workspace.message && <p role="status">{workspace.message}</p>}
         {criteriaNotice && <p role="status">{criteriaNotice}</p>}
         {!!workspace.items.length && <label>Черновик

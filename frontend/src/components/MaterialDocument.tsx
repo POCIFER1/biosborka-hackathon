@@ -1,45 +1,33 @@
-import { useState } from 'react'
-import { drafts } from '../api/drafts'
-import { useDrafts } from '../hooks/useDrafts'
 import type { AutomaticApplication } from '../api/client'
+import type { Draft } from '../api/drafts'
+import { ListChecks } from 'lucide-react'
 
-export default function MaterialDocument({ projectId, application, requestedId, onTasks }: {
-  projectId: string; application: AutomaticApplication | null; requestedId?: string; onTasks: () => void
+const stages: Record<string, string> = { intake: 'Проверка документов', discovery: 'Распознавание материалов',
+  parse: 'Разбор научных данных', match: 'Сопоставление соединений', analysis: 'Химический анализ',
+  markush: 'Построение формул Маркуша', validation: 'Проверка формул', render: 'Перевод и формирование документа' }
+
+export default function MaterialDocument({ draft, message, application, pending, onTasks }: {
+  draft: Draft | null; message: string; application: AutomaticApplication | null; pending: boolean; onTasks: () => void
 }) {
-  const { draft, message } = useDrafts(projectId)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const pending = application ? (application.status !== 'SUPERSEDED' && !application.document_ready) || Boolean(requestedId && application.id !== requestedId)
-    : Boolean(requestedId || localStorage.getItem(`patentflow.automatic.${projectId}`))
-  if (pending) return <section className="panel content-stack" aria-busy="true" aria-live="polite">
+  const processing = application?.processing
+  const paused = processing?.state === 'PAUSED'
+  const progress = processing?.progress
+  if (pending) return <section className="panel content-stack" aria-busy={!paused} aria-live="polite">
     <h2>Формирование патентной заявки</h2>
-    <progress aria-label="Обработка документов" />
-    <p role="status">Обрабатываем документы, сопоставляем соединения и формируем итоговую заявку. На больших наборах это может занять десятки минут.</p>
+    {paused ? <p role="alert">Обработка приостановлена. Перезапустите локальное приложение, чтобы продолжить. Уже обработанные данные сохранены.</p>
+      : <><progress aria-label="Обработка документов" value={progress?.total ? progress.processed : undefined} max={progress?.total || 100} />
+        <p role="status">{processing?.state === 'QUEUED' ? 'Заявка ожидает обработки.' : stages[processing?.stage ?? ''] ?? 'Обрабатываем документы и формируем итоговую заявку.'}</p></>}
+    {progress && progress.total > 0 && <p>Обработано фрагментов источников: {progress.processed} из {progress.total}.</p>}
     <p className="muted">После завершения здесь появятся документ и замечания по недостающим или противоречивым данным.</p>
   </section>
   if (!draft) return <p role="status">{message}</p>
-  async function download() {
-    if (!draft) return
-    setBusy(true); setError('')
-    try {
-      const blob = await drafts.previewDocument(projectId, draft.id, draft.version)
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url; link.download = `patent-application-v${draft.version}.docx`
-      document.body.append(link); link.click(); link.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Не удалось скачать документ.') }
-    finally { setBusy(false) }
-  }
-  return <section className="panel content-stack" aria-live="polite">
+  return <section className="panel content-stack document-summary-card" aria-live="polite">
     <h2>Патентная заявка</h2>
     <p>Заявка сформирована. Версия {draft.version}.</p>
     <p>Недостающие данные и замечания вынесены в задачи. После дополнения материалов запустите формирование новой версии.</p>
     <div className="hero-actions">
-      <button type="button" className="primary-button" disabled={busy} onClick={() => void download()}>Скачать документ DOCX</button>
-      <button type="button" className="text-button" onClick={onTasks}>Открыть задачи и замечания</button>
+      <button type="button" className="secondary-button" onClick={onTasks}><ListChecks aria-hidden="true" />Открыть задачи и замечания</button>
     </div>
-    {error && <p role="alert">{error}</p>}
     <details><summary>Просмотреть документ</summary><div className="content-stack">
       {draft.english_content?.map((item, index) => item.kind === 'image'
         ? <figure key={index}><img src={`data:image/png;base64,${item.image_png}`} alt={item.caption} style={{ maxWidth: '100%' }} /><figcaption>{item.caption}</figcaption></figure>

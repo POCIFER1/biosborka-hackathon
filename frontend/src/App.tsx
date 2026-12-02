@@ -9,6 +9,7 @@ import {
   Upload,
   Trash2,
   Plus,
+  FilePlus2,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
 import WorkspaceTools from './components/WorkspaceTools'
@@ -32,6 +33,8 @@ import { useMaterials } from './hooks/useMaterials'
 import { useAutomaticApplication } from './hooks/useAutomaticApplication'
 import type { AutomaticApplication, SourceFile } from './api/client'
 import MaterialDocument from './components/MaterialDocument'
+import DraftDownloadButton from './components/DraftDownloadButton'
+import { useDrafts } from './hooks/useDrafts'
 import './App.css'
 
 const acceptFiles = '.sdf,.csv,.xlsx,.docx,.pdf,.txt'
@@ -103,7 +106,7 @@ export default function App() {
         <main className="main-content">
           {automatic.message && <p role="alert">{automatic.message} <button type="button" className="text-button" onClick={automatic.refresh}>Обновить автоматическую заявку</button></p>}
           {automaticApplication && page !== 'materials' && <section className="panel content-stack automatic-status" aria-live="polite">
-            <p>{automaticApplication.status === 'SUPERSEDED' ? 'Сохранена предыдущая версия заявки.' : !automaticApplication.document_ready ? 'Формируется итоговая заявка. Обработка может занять несколько минут.' : 'Заявка сформирована. Замечания и недостающие данные доступны в задачах.'}</p>
+            <p>{automaticApplication.status === 'SUPERSEDED' ? 'Сохранена предыдущая версия заявки.' : automaticApplication.processing?.state === 'PAUSED' ? 'Обработка приостановлена. Перезапустите локальное приложение; сохранённые этапы будут использованы повторно.' : !automaticApplication.document_ready ? 'Формируется итоговая заявка. Обработка может занять несколько минут.' : 'Заявка сформирована. Замечания и недостающие данные доступны в задачах.'}</p>
             <button type="button" className="text-button" disabled={!automaticApplication.document_ready} onClick={() => {
               localStorage.setItem(`patentflow.drafts.${projectId}`, JSON.stringify({ selected: automaticApplication.id }));
               window.dispatchEvent(new Event('patentflow:draft-selected')); setPage('draft')
@@ -300,8 +303,23 @@ function OverviewScreen({
   )
 }
 
-function MaterialsUpload({ materials, application, processing, preparation, onTasks }: {
+type MaterialsUploadProps = {
   materials: ReturnType<typeof useMaterials>; application: AutomaticApplication | null; processing: boolean; preparation: ReturnType<typeof usePreparation>['context']; onTasks: () => void
+}
+
+function MaterialsUpload(props: MaterialsUploadProps) {
+  return props.materials.projectId
+    ? <ProjectMaterialsUpload key={props.materials.projectId} {...props} projectId={props.materials.projectId} />
+    : <MaterialsUploadView {...props} workspace={null} />
+}
+
+function ProjectMaterialsUpload(props: MaterialsUploadProps & { projectId: string }) {
+  const workspace = useDrafts(props.projectId, props.materials.automaticDraftId ?? props.application?.id)
+  return <MaterialsUploadView {...props} workspace={workspace} />
+}
+
+function MaterialsUploadView({ materials, application, processing, preparation, onTasks, workspace }: MaterialsUploadProps & {
+  workspace: ReturnType<typeof useDrafts> | null
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [inspectedId, setInspectedId] = useState<string | null>(null)
@@ -310,10 +328,15 @@ function MaterialsUpload({ materials, application, processing, preparation, onTa
   const selectedIds = new Set(selectedFiles.map((file) => file.id))
   const selectionDisabled = busy || processing || loadError
   const inspected = files.find((file) => file.id === inspectedId)
-  const generating = Boolean(materials.automaticDraftId && application?.id !== materials.automaticDraftId) || Boolean(application && application.status !== 'SUPERSEDED' && !application.document_ready)
+  const generating = application ? (application.status !== 'SUPERSEDED' && !application.document_ready) || Boolean(materials.automaticDraftId && application.id !== materials.automaticDraftId)
+    : Boolean(materials.automaticDraftId || materials.projectId && localStorage.getItem(`patentflow.automatic.${materials.projectId}`))
+  const draft = workspace?.draft?.id === application?.id ? workspace?.draft ?? null : null
+  const matchingSources = application && application.source_ids.length === selectedFiles.length
+    && selectedFiles.every((file) => application.source_ids.includes(file.id))
+  const canDownload = Boolean(draft?.automatic?.document_ready && application?.document_ready && matchingSources && !generating)
 
   return (
-    <div className="content-stack">
+    <div className="content-stack materials-workspace button-system">
       <section className="panel upload-panel">
         <h2>Загрузка материалов</h2>
         <p className="muted">
@@ -351,11 +374,16 @@ function MaterialsUpload({ materials, application, processing, preparation, onTa
           <small>SDF · CSV · XLSX · DOCX · PDF · TXT</small>
         </div>
         {message && <p className="upload-message" role="status" style={{ whiteSpace: 'pre-line' }}>{message}</p>}
-        <button type="button" className="primary-button" disabled={busy || generating || loadError || selectionError || !selectedFiles.length} onClick={() => void materials.generateDocument()}>{busy || generating ? 'Обработка…' : 'Сформировать документ'}</button>
+        <div className="material-actions">
+          <button type="button" className="primary-button" disabled={busy || generating || loadError || selectionError || !selectedFiles.length} onClick={() => void materials.generateDocument()}>
+            <FilePlus2 aria-hidden="true" />{busy || generating ? 'Обработка…' : 'Сформировать документ'}
+          </button>
+          <DraftDownloadButton projectId={materials.projectId} draft={draft} disabled={!canDownload || busy} />
+        </div>
         {loadError && <button type="button" className="secondary-button" disabled={busy} onClick={() => void refresh()}>Повторить подключение</button>}
       </section>
 
-      {materials.projectId && <MaterialDocument projectId={materials.projectId} application={application} requestedId={materials.automaticDraftId} onTasks={onTasks} />}
+      {materials.projectId && <MaterialDocument draft={draft} message={workspace?.busy ? 'Загрузка заявки…' : workspace?.message ?? ''} application={application} pending={generating} onTasks={onTasks} />}
 
       <section className="panel file-list-panel">
         <h2>Загруженные документы</h2>

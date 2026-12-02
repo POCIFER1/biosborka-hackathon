@@ -3,7 +3,7 @@ import { api } from '../api/client'
 import { drafts, type Draft, type DraftSummary, type DraftPlan, type DraftSettings } from '../api/drafts'
 
 type Generation = { id: string }
-export function useDrafts(projectId: string) {
+export function useDrafts(projectId: string, preferredId?: string) {
   const key = `patentflow.drafts.${projectId}`
   const [restored] = useState(() => {
     try {
@@ -79,7 +79,7 @@ export function useDrafts(projectId: string) {
           page = await drafts.list(projectId, all.length, controller.signal)
           all.push(...page)
         } while (page.length === 100)
-        const id = selected ?? all[0]?.id
+        const id = preferredId ?? selected ?? all[0]?.id
         if (id && localStorage.getItem(`patentflow.automatic.${projectId}`) === id) {
           const application = await api.automatic(projectId, id, controller.signal)
           if (controller.signal.aborted) return
@@ -114,7 +114,7 @@ export function useDrafts(projectId: string) {
     }
     void load()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [projectId, generation, selected, revision, persist, restored.error])
+  }, [projectId, generation, selected, preferredId, revision, persist, restored.error])
 
   async function create(settings: DraftSettings) {
     if (busy || lock.current) return

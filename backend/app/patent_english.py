@@ -122,7 +122,9 @@ def translate_text(source, llm, artifact, checkpoint=lambda: None):
 
     def generate():
         import json
-        for attempt in range(2 if len(source) > 180 else 3):
+        # A third deterministic request with the same protected input repeats
+        # the same failed output. Split long passages after two distinct tries.
+        for attempt in range(2):
             checkpoint()
             try:
                 protected, replacements = protected_numbers(source) if attempt else (source, {})

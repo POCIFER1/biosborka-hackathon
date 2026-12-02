@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { api } from '../api/client'
-import { drafts, type Draft } from '../api/drafts'
+import type { Draft } from '../api/drafts'
+import DraftDownloadButton from './DraftDownloadButton'
+import { ListChecks } from 'lucide-react'
 
 const phases: Record<string, string> = { intake: 'Проверка оригиналов', discovery: 'Распознавание материалов', parse: 'Разбор документов', match: 'Сопоставление данных', analysis: 'Химический анализ', markush: 'Генерация формул', validation: 'Проверка формул', render: 'Формирование английского документа', complete: 'Готово к экспертной проверке' }
 const issues: Record<string, string> = {
@@ -14,17 +16,6 @@ export default function AutomaticDraftActions({ projectId, draft, onRefresh, onT
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const automatic = draft.automatic!
-  async function download() {
-    setBusy(true)
-    try {
-      const blob = await drafts.previewDocument(projectId, draft.id, draft.version)
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a'); link.href = url; link.download = `application-draft-v${draft.version}.docx`
-      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setMessage('Черновик DOCX передан для скачивания.')
-    } catch (error) { setMessage(error instanceof Error ? error.message : 'Не удалось скачать черновик.') }
-    finally { setBusy(false) }
-  }
   async function retry() {
     setBusy(true)
     try { await api.automaticRetry(projectId, draft.id); window.dispatchEvent(new Event('patentflow:automatic-updated')); onRefresh() }
@@ -40,8 +31,8 @@ export default function AutomaticDraftActions({ projectId, draft, onRefresh, onT
     {automatic.status === 'FAILED' && <p role="alert">Автоматическая обработка остановилась. Текущий черновик и оригиналы сохранены.</p>}
     {automatic.issue && <p>{issues[automatic.issue.code] ?? automatic.issue.message ?? 'Проверьте исходные материалы и повторите обработку.'}</p>}
     <div className="hero-actions">
-      <button type="button" className="secondary-button" disabled={busy} onClick={() => void download()}>Скачать заявку DOCX</button>
-      <button type="button" className="text-button" onClick={onTasks}>Открыть задачи проверки</button>
+      <DraftDownloadButton projectId={projectId} draft={draft} disabled={busy} label="Скачать заявку DOCX" />
+      <button type="button" className="secondary-button" onClick={onTasks}><ListChecks aria-hidden="true" />Открыть задачи проверки</button>
       {automatic.status === 'FAILED' && <button type="button" className="text-button" disabled={busy} onClick={() => void retry()}>Повторить автоматическую обработку</button>}
     </div>
     {message && <p role="status">{message}</p>}

@@ -126,16 +126,41 @@ def application_row(db, project_id, application_id):
 
 
 def application_output(db, row):
-    latest = db.scalar(select(AutomaticDraftVersion).filter_by(application_id=row.id)
-                       .order_by(AutomaticDraftVersion.version.desc()).limit(1))
+    latest = db.execute(select(AutomaticDraftVersion.version,
+        AutomaticDraftVersion.payload['publication'].as_string().label('publication'))
+        .where(AutomaticDraftVersion.application_id == row.id)
+        .order_by(AutomaticDraftVersion.version.desc()).limit(1)).first()
     version = db.scalar(select(func.max(AutomaticDraftVersion.version)).select_from(AutomaticDraftVersion)
         .join(AutomaticApplication, AutomaticApplication.id == AutomaticDraftVersion.application_id)
         .where(AutomaticApplication.id == row.id, published_condition()))
+    ready = bool(latest and latest.publication == 'COMPLETE') or bool(
+        latest and latest.publication is None and row.workflow['phase'] == 'complete' and latest.version > 1)
     return {"id": row.id, "project_id": row.project_id, "version": version,
-            "document_ready": bool(latest and latest.payload.get('publication') == 'COMPLETE') or
-                bool(latest and 'publication' not in latest.payload and row.workflow['phase'] == 'complete' and latest.version > 1),
+            "document_ready": ready,
+            "processing": processing_output(db, row) if not ready and row.status != 'SUPERSEDED' else None,
             "status": row.status, "source_ids": row.source_ids,
             "workflow": row.workflow, "issue": row.issue}
+
+
+def processing_output(db, row):
+    phase = row.workflow['phase']
+    ids = row.workflow.get(f'{phase}_ids', [])
+    if row.workflow.get(f'{phase}_id'):
+        ids = [row.workflow[f'{phase}_id']]
+    if row.workflow.get('fallback_render_id'):
+        phase, ids = 'render', [row.workflow['fallback_render_id']]
+    jobs = list(db.execute(select(Job.status, Job.lease_until, Job.result['progress'].label('progress')).where(
+        Job.project_id == row.project_id, Job.id.in_([UUID(value) for value in ids]))))
+    now = db.scalar(select(func.clock_timestamp()))
+    active = next((job for job in jobs if job.status == 'RUNNING' and job.lease_until > now), None)
+    expired = next((job for job in jobs if job.status == 'RUNNING'), None)
+    selected = active or expired
+    state = 'RUNNING' if active else 'PAUSED' if expired else 'QUEUED' if any(job.status == 'QUEUED' for job in jobs) else 'FINALIZING'
+    progress = selected.progress if selected else None
+    if not (isinstance(progress, dict) and all(isinstance(progress.get(key), int) for key in ('total', 'processed', 'included'))
+            and 0 <= progress['included'] <= progress['processed'] <= progress['total']):
+        progress = None
+    return {'state': state, 'stage': phase, 'progress': progress}
 
 
 def automatic_summary(db, row, version=None):

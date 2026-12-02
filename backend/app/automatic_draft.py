@@ -2,9 +2,10 @@
 from copy import deepcopy
 import json
 import logging
+from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from backend.app.automatic_applications import NOTICE, preliminary_payload
 from backend.app.db import (
@@ -140,6 +141,15 @@ class AutomaticDraftWorker(Worker):
         super().__init__(sessions, storage, **options)
         self.llm = llm
 
+    def report_progress(self, attempt, progress):
+        if not self.renew(attempt):
+            raise Problem('AUTOMATIC_DRAFT_LEASE_LOST', 'Draft processing was interrupted', 409)
+        with self.sessions.begin() as db:
+            changed = db.execute(update(Job).where(*self.active(attempt)).values(result={
+                'progress': {**progress, 'updated_at': datetime.now(timezone.utc).isoformat()}}))
+            if changed.rowcount != 1:
+                raise Problem('AUTOMATIC_DRAFT_LEASE_LOST', 'Draft processing was interrupted', 409)
+
     def run_once(self):
         attempt = self.claim()
         if attempt is None:
@@ -260,7 +270,8 @@ class AutomaticDraftWorker(Worker):
             from backend.app.material_document import render_available
             from backend.app.draft_checkpoints import CheckpointStore
             cache = CheckpointStore(self, attempt)
-            payload = render_available(payload, llm, checkpoint, artifact_store=cache.artifact)
+            payload = render_available(payload, llm, checkpoint, artifact_store=cache.translation,
+                                       on_status=lambda value: self.report_progress(attempt, value))
             def publish(db):
                 from backend.app.automatic_applications import publish_document
                 app = db.get(AutomaticApplication, application.id, with_for_update=True)
@@ -291,7 +302,8 @@ class AutomaticDraftWorker(Worker):
                 payload['issues'].append(deepcopy(application.issue))
         llm = self.llm if self.llm and self.llm.version == attempt.config['llm_version'] else None
         cache = CheckpointStore(self, attempt)
-        payload = render_available(payload, llm, checkpoint, artifact_store=cache.artifact)
+        payload = render_available(payload, llm, checkpoint, artifact_store=cache.translation,
+                                   on_status=lambda value: self.report_progress(attempt, value))
         def publish(db):
             app = db.get(AutomaticApplication, UUID(attempt.config['application_id']), with_for_update=True)
             if app.workflow.get('fallback_render_id') != str(attempt.job_id):

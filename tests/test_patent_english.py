@@ -45,7 +45,7 @@ def test_translation_requires_model_and_rejects_bad_candidate():
     llm = Translator("Material 99 mg")
     with pytest.raises(Problem, match="failed verification"):
         translate_text("Материал 10 mg", llm, artifact)
-    assert llm.calls == 3
+    assert llm.calls == 2
 
 
 def test_translation_reuses_verified_artifact_and_preserves_original():

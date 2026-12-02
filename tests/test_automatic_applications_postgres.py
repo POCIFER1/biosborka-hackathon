@@ -276,6 +276,7 @@ def test_checkpoints_resume_without_exposing_intermediate_document_versions(setu
         application = db.get(AutomaticApplication, UUID(started['id']))
         begin_document_version(db, application)
         application.status = 'PROCESSING'
+        application.workflow = {**application.workflow, 'phase': 'render'}
         job = db.get(Job, job_id)
         job.config = {**job.config, 'llm_version': 'translation-resume-control', 'document_version': 2}
         job.status, job.attempts = 'QUEUED', 0
@@ -296,17 +297,24 @@ def test_checkpoints_resume_without_exposing_intermediate_document_versions(setu
     path = f"/projects/{pid}/drafts/{started['id']}"
     partial = client.get(path).json()
     assert partial['version'] == 1 and not partial['automatic']['document_ready']
+    assert partial['automatic']['processing']['state'] == 'RUNNING'
+    assert partial['automatic']['processing']['progress']['processed'] == 5
+    assert partial['automatic']['processing']['progress']['total'] == 12
     assert client.get(path + '/preview-document?version=1').status_code == 200
     assert client.get(path + '/preview-document?version=2').status_code == 409
     with sessions.begin() as db:
         assert db.scalar(select(func.count()).select_from(DraftCheckpoint).where(DraftCheckpoint.run_id == job_id)) == 6
         job = db.get(Job, job_id)
         job.lease_until -= timedelta(minutes=3)
+    paused = client.get(f"/projects/{pid}/automatic-applications/{started['id']}").json()
+    assert paused['processing']['state'] == 'PAUSED' and not paused['document_ready']
+    assert paused['processing']['progress']['processed'] == 5
     resumed = Translation()
     assert AutomaticDraftWorker(sessions, storage, llm=resumed).run_once()
     assert resumed.calls == 6
     complete = client.get(path).json()
     assert complete['version'] == 2 and complete['automatic']['document_ready']
+    assert complete['automatic']['processing'] is None
     assert complete['coverage_report']['included_passages'] == 12
     assert complete['coverage_report']['remaining_passages'] == 0
     assert client.get(path, params={'version': 1}).json()['coverage_report']['included_passages'] == 0

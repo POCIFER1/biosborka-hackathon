@@ -22,6 +22,8 @@ export type Run = {
 export type AutomaticApplication = {
   id: string; project_id: string; version: number | null; document_ready: boolean; source_ids: string[]
   status: 'PROCESSING' | 'NEEDS_REVIEW' | 'FAILED' | 'READY_FOR_REVIEW' | 'SUPERSEDED'
+  processing?: { state: 'RUNNING' | 'PAUSED' | 'QUEUED' | 'FINALIZING'; stage: string;
+    progress: { total: number; processed: number; included: number; updated_at: string } | null } | null
   issue: { code: string; message: string } | null
   workflow: { phase: string; intake_id?: string; discovery_id?: string; parse_id?: string; match_id?: string;
     analysis_id?: string; markush_ids?: string[]; validation_ids?: string[]; render_id?: string }

@@ -40,7 +40,7 @@ def source_tables(items):
     return result, sources
 
 
-def render_available(payload, llm=None, checkpoint=lambda: None, *, artifact_store=None, on_progress=None):
+def render_available(payload, llm=None, checkpoint=lambda: None, *, artifact_store=None, on_progress=None, on_status=None):
     """Translation failures become tasks, never invented scientific translations."""
     result = deepcopy(payload)
     translations, cache = {}, {}
@@ -106,17 +106,24 @@ def render_available(payload, llm=None, checkpoint=lambda: None, *, artifact_sto
     result['english_content'] = [encode(item, lambda text: '' if CYRILLIC.search(text) else text) for item in items]
     result['material_document'] = True
     result['english_translations'] = translations
-    translated, published = 0, 0
+    translated, published, processed, reported = 0, 0, 0, 0
+    if on_status:
+        on_status({'total': len(source_texts), 'processed': 0, 'included': 0})
     for index, item in enumerate(items):
         result['english_content'][index] = encode(item, transform)
         for passage in ([item] if isinstance(item, Text) else table_sources.get(id(item), [])):
             if passage.source and passage.source.get('block_id') in source_block_ids and (not CYRILLIC.search(passage.value) or translations.get(sha256(passage.value.encode()).hexdigest(), {}).get('english')):
                 translated += 1
+            if passage.source and passage.source.get('block_id') in source_block_ids:
+                processed += 1
         result['coverage_report'] = {'source_passages': len(source_texts), 'included_passages': translated,
             'remaining_passages': len(source_texts) - translated, 'numeric_verification': 'ENFORCED'}
         if on_progress and translated >= published + 5:
             on_progress(deepcopy(result))
             published = translated
+        if on_status and (processed >= reported + 5 or processed == len(source_texts) and processed != reported):
+            on_status({'total': len(source_texts), 'processed': processed, 'included': translated})
+            reported = processed
     result['english_content'] = [item for item in result['english_content']
                                  if item['kind'] != 'text' or item['text'].strip()]
     from docx.image.image import Image

@@ -1,5 +1,7 @@
 import json
 import os
+import logging
+import time
 from http.client import HTTPConnection, HTTPException
 
 from backend.app.knowledge_types import GUIDANCE_PROMPT
@@ -9,6 +11,8 @@ from backend.app.automatic_documents import PROMPT as AUTO_PROMPT, PROMPT_VERSIO
 from backend.app.patent_english import PROMPT as ENGLISH_PROMPT, VERSION as ENGLISH_VERSION
 from backend.app.patent_prose import PROMPT as DRAFT_PROMPT
 from backend.app.patent_prose import PROMPT_VERSION as DRAFT_VERSION
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "Extract candidate synthesis, characterization, assay and identifier cross-reference "
@@ -55,7 +59,10 @@ class OllamaExtractor:
         options = {"temperature": 0}
         timeout = 25
         if prompt_version == ENGLISH_VERSION:
-            options.update(num_ctx=8192, num_predict=4096)
+            # Paragraphs are bounded to 600 characters. A larger KV cache wastes
+            # memory on small local machines; retain headroom for unbroken tokens.
+            options.update(num_ctx=4096 if len(text) <= 1800 else 8192,
+                           num_predict=1536 if len(text) <= 1800 else 4096)
             timeout = int(os.getenv('CHIMRAR_TRANSLATION_TIMEOUT_SECONDS', '90'))
         if prompt_version == AUTO_VERSION:
             options.update(num_ctx=8192, num_predict=4096)
@@ -75,11 +82,17 @@ class OllamaExtractor:
             # block so structured output starts in the actual answer channel.
             messages[0]['content'] += ' /no_think'
             messages.append({'role': 'assistant', 'content': '<think>\n\n</think>\n\n'})
+        started = time.monotonic()
+        if prompt_version == ENGLISH_VERSION:
+            logger.info('Translating source passage (%s characters)', len(text))
         payload = _ollama_post(self.port, "/api/chat", {
             "model": self.model, "stream": False, "think": prompt_version not in {AUTO_VERSION, ENGLISH_VERSION}, "format": schema,
             "options": options,
             "messages": messages,
         }, timeout=timeout)
+        if prompt_version == ENGLISH_VERSION:
+            logger.info('Translation response: %.1f seconds, %s tokens, %s',
+                        time.monotonic() - started, payload.get('eval_count'), payload.get('done_reason'))
         if payload.get("done") is not True or payload.get("done_reason") != "stop":
             raise ValueError("Local extractor response was incomplete")
         message = payload.get("message")

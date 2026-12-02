@@ -307,7 +307,7 @@ class DraftWorker(Worker):
 
                 def transform(text):
                     checkpoint()
-                    translated = translate_text(text, translator, saved.artifact, checkpoint)
+                    translated = translate_text(text, translator, saved.translation, checkpoint)
                     if translated != text:
                         translations[sha256(text.encode()).hexdigest()] = {
                             "source": text, "english": translated, "status": "REQUIRES_EXPERT_REVIEW"}
