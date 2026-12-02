@@ -3,6 +3,7 @@ import { documentText } from '../api/drafts'
 import { riskLabels, type RiskLevel } from '../api/formulaRisk'
 import { useDrafts } from '../hooks/useDrafts'
 import FormulaRisk from './FormulaRisk'
+import DraftPicker from './DraftPicker'
 
 export default function DraftFormulaPriorities({ projectId, onOpenDraft }: {
   projectId: string; onOpenDraft: () => void
@@ -17,12 +18,8 @@ export default function DraftFormulaPriorities({ projectId, onOpenDraft }: {
     <p className="muted">Зелёные — низкий риск по проверенным данным, жёлтые — требуется проверка, красные — есть блокирующие замечания. Цвет не гарантирует получение патента и не меняет состав заявки.</p>
     <button type="button" className="text-button" disabled={workspace.busy} onClick={workspace.refresh}>Обновить приоритеты</button>
     <p role="status">{workspace.busy ? 'Загрузка формул заявки…' : workspace.message}</p>
-    {!!workspace.items.length && <label>Патентная заявка
-      <select disabled={workspace.busy} value={workspace.selected ?? ''} onChange={(event) => workspace.select(event.target.value)}>
-        <option value="" disabled>Выберите заявку</option>
-        {workspace.items.map((item) => <option key={item.id} value={item.id}>{new Date(item.created_at).toLocaleString('ru-RU')} · Версия {item.version} · {item.status}</option>)}
-      </select>
-    </label>}
+    {!!workspace.items.length && <DraftPicker label="Патентная заявка" items={workspace.items} value={workspace.selected}
+      disabled={workspace.busy} onChange={workspace.select} />}
     {draft && <>
       <p>{draft.document_title ?? 'Patent application draft'} · Версия {draft.version}</p>
       {draft.status === 'STALE' && <p role="alert">Заявка устарела. Обновите данные и экспертное утверждение перед использованием формул.</p>}

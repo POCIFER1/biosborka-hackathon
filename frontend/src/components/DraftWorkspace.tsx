@@ -12,6 +12,7 @@ import PatentCriteriaReview from './PatentCriteriaReview'
 import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
 import { RefreshCw } from 'lucide-react'
+import DraftPicker, { DraftStatus } from './DraftPicker'
 
 function BlockEditor({ block, draft, projectId, onUpdated }: {
   block: DraftBlock; draft: Draft; projectId: string; onUpdated: (draft: Draft) => void
@@ -148,12 +149,8 @@ export default function DraftWorkspace({ projectId, matchRunId, mode, onOpenTask
         </div>
         {workspace.message && <p role="status">{workspace.message}</p>}
         {criteriaNotice && <p role="status">{criteriaNotice}</p>}
-        {!!workspace.items.length && <label>Черновик
-          <select disabled={workspace.busy} value={workspace.selected ?? ''} onChange={(event) => workspace.select(event.target.value)}>
-            <option value="" disabled>Выберите черновик</option>
-            {workspace.items.map((item) => <option key={item.id} value={item.id}>{new Date(item.created_at).toLocaleString('ru-RU')} · Версия {item.version} · {item.status}</option>)}
-          </select>
-        </label>}
+        {!!workspace.items.length && <DraftPicker label="Черновик" items={workspace.items} value={workspace.selected}
+          disabled={workspace.busy} onChange={workspace.select} />}
         {workspace.plan && <details>
           <summary>Ход генерации — готово блоков {workspace.plan.completed_block_ids.length}</summary>
           <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(workspace.plan, null, 2)}</pre>
@@ -203,7 +200,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode, onOpenTask
         {!draft.automatic && <DraftExport key={`${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onStale={workspace.refresh} />}
         <section className="panel content-stack">
           <h2>{draft.english_content ? draft.document_title ?? 'Patent application draft' : 'Черновик предыдущей версии'}</h2>
-          <p>Версия {draft.version} · {draft.status}</p>
+          <div className="draft-metadata"><span>Версия {draft.version}</span><DraftStatus status={draft.status} /></div>
           {mode === 'draft' && draft.english_content && <button type="button" className="secondary-button" disabled={!!draft.automatic && draft.automatic.status !== 'READY_FOR_REVIEW'} onClick={() => setEditing((value) => !value)}>{editing ? 'Просмотреть документ' : 'Редактировать текст'}</button>}
           {draft.status === 'STALE' && <p>Черновик устарел. Требуется актуальное утверждение формулы и новая генерация. {draft.stale_reason}</p>}
           {!!draft.issues.length && <details><summary>Замечания к черновику — {draft.issues.length}</summary>

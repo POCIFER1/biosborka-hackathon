@@ -105,13 +105,6 @@ export default function App() {
 
         <main className="main-content">
           {automatic.message && <p role="alert">{automatic.message} <button type="button" className="text-button" onClick={automatic.refresh}>Обновить автоматическую заявку</button></p>}
-          {automaticApplication && page !== 'materials' && <section className="panel content-stack automatic-status" aria-live="polite">
-            <p>{automaticApplication.status === 'SUPERSEDED' ? 'Сохранена предыдущая версия заявки.' : automaticApplication.processing?.state === 'PAUSED' ? 'Обработка приостановлена. Перезапустите локальное приложение; сохранённые этапы будут использованы повторно.' : !automaticApplication.document_ready ? 'Формируется итоговая заявка. Обработка может занять несколько минут.' : 'Заявка сформирована. Замечания и недостающие данные доступны в задачах.'}</p>
-            <button type="button" className="text-button" disabled={!automaticApplication.document_ready} onClick={() => {
-              localStorage.setItem(`patentflow.drafts.${projectId}`, JSON.stringify({ selected: automaticApplication.id }));
-              window.dispatchEvent(new Event('patentflow:draft-selected')); setPage('draft')
-            }}>Открыть сформированную заявку</button>
-          </section>}
           {page === 'overview' ? (
             <OverviewScreen
               role={role}
