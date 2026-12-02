@@ -1,10 +1,13 @@
 import type { Draft } from './drafts'
 import { canAcceptExport, type ExportReport } from './exports'
+import { taskRole } from './taskRoles'
+import type { Role } from '../types/project'
 
 export type PatentTask = {
   id: string
   title: string
   code: string
+  role: Role
   description: string
   priority: 'high' | 'medium'
   action: 'draft' | 'report'
@@ -19,6 +22,17 @@ const titles: Record<string, string> = {
   FORMULA_CRITERIA_REVIEW_MISSING: 'Добавить экспертную оценку патентных критериев',
   FORMULA_CRITERIA_NOT_SUPPORTED: 'Проверить обоснование патентных критериев',
   SYNTHESIS_TRANSLATION_REVIEW_REQUIRED: 'Проверить перевод методики',
+  PREPARATION_NOT_DESCRIBED: 'Дополнить описание получения соединения',
+  PARTIAL_PREPARATION: 'Дополнить этапы синтеза',
+  SOURCE_DECLARED_GAP_OR_CONFLICT: 'Уточнить пропуски и противоречия в исходных данных',
+  NO_MARKUSH_VARIANTS: 'Проверить каркас и правила формул Маркуша',
+  CANDIDATE_FORMULA_BLOCKED: 'Устранить замечания к химической формуле',
+  CANDIDATE_DEPICTION_REVIEW_REQUIRED: 'Проверить изображение химической структуры',
+  SOURCE_FIGURE_REVIEW_REQUIRED: 'Проверить рисунок исходного документа',
+  SOURCE_READ_FAILED: 'Проверить доступность исходного файла',
+  SOURCE_STRUCTURES_REQUIRED: 'Добавить структуры соединений',
+  SOURCE_INTERPRETATION_REQUIRED: 'Уточнить состав научных материалов',
+  ROUNDTRIP_MISMATCH: 'Проверить полноту переноса данных в документ',
 }
 const descriptions: Record<string, string> = {
   NO_CONFIRMED_SYNTHESIS: 'Для соединения отсутствует подтверждённое описание синтеза. Проверьте связанные исходные материалы.',
@@ -43,19 +57,19 @@ export function buildPatentTasks(draft: Draft, report?: ExportReport | null): Pa
       AUTOMATIC_DRAFT_REVIEW_REQUIRED: 'Проверить сформированную заявку',
     }
     return [...new Map(issues.map((issue) => [JSON.stringify(issue), issue])).values()].map((issue, index) => ({
-      id: `document-${index}`, code: issue.code, title: labels[issue.code] ?? titles[issue.code] ?? issue.code,
+      id: `document-${index}`, code: issue.code, role: taskRole(issue), title: labels[issue.code] ?? titles[issue.code] ?? issue.code,
       description: typeof issue.remediation === 'string' ? issue.remediation : typeof issue.message === 'string' ? issue.message : 'Сверьте фрагмент заявки с исходными материалами. Документ остаётся доступным для скачивания.',
       priority: 'high' as const, action: 'draft' as const, details: issue,
     }))
   }
   if (draft.status === 'STALE') return [{
-    id: 'stale', code: 'STALE_DRAFT', title: 'Обновить устаревший черновик',
+    id: 'stale', code: 'STALE_DRAFT', role: 'patent', title: 'Обновить устаревший черновик',
     description: 'Проверьте актуальное утверждение формулы и сформируйте новый черновик.',
     priority: 'high', action: 'draft',
   }]
   const tasks = new Map<string, PatentTask>()
   if (!draft.english_content) tasks.set('english', {
-    id: 'english', code: 'ENGLISH_DOCUMENT_REQUIRED', title: 'Сформировать английский документ',
+    id: 'english', code: 'ENGLISH_DOCUMENT_REQUIRED', role: 'patent', title: 'Сформировать английский документ',
     description: 'Создайте новый черновик с английским представлением исходных данных.',
     priority: 'high', action: 'draft',
   })
@@ -63,7 +77,7 @@ export function buildPatentTasks(draft: Draft, report?: ExportReport | null): Pa
     const id = issueKey(issue)
     const previous = tasks.get(id)
     tasks.set(id, {
-      id, code: issue.code, title: titles[issue.code] ?? issue.code,
+      id, code: issue.code, role: taskRole(issue), title: titles[issue.code] ?? issue.code,
       description: typeof issue.remediation === 'string' ? issue.remediation :
         previous?.description ?? descriptions[issue.code] ?? 'Проверьте замечание и связанные данные в документе.',
       priority: issue.severity === 'CRITICAL' || previous?.priority === 'high' ? 'high' : 'medium',
@@ -75,7 +89,7 @@ export function buildPatentTasks(draft: Draft, report?: ExportReport | null): Pa
     report.report.draft_version === draft.version
   if (report === null || (report?.report && !matchingReport)) {
     tasks.set('validation', {
-      id: 'validation', code: 'EXPORT_VALIDATION_REQUIRED', title: 'Выполнить проверку документа',
+      id: 'validation', code: 'EXPORT_VALIDATION_REQUIRED', role: 'patent', title: 'Выполнить проверку документа',
       description: 'Запустите проверку актуальной версии и изучите отчёт.',
       priority: 'medium', action: 'report',
     })
@@ -89,7 +103,7 @@ export function buildPatentTasks(draft: Draft, report?: ExportReport | null): Pa
     }
     if (canAcceptExport(report, draft.id, draft.version) && !report.acceptance) {
       tasks.set('acceptance', {
-        id: 'acceptance', code: 'EXPORT_ACCEPTANCE_REQUIRED', title: 'Принять проверенную версию',
+        id: 'acceptance', code: 'EXPORT_ACCEPTANCE_REQUIRED', role: 'patent', title: 'Принять проверенную версию',
         description: 'Сверьте документ с источниками и сохраните экспертное принятие с обоснованием.',
         priority: 'high', action: 'report',
       })

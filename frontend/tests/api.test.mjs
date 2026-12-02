@@ -21,6 +21,8 @@ const { drafts } = await import(await moduleUrl('drafts'))
 const { api } = await import(await moduleUrl('client'))
 const { knowledge } = await import(await moduleUrl('knowledge'))
 const { cleanRules, analysisSettings } = await import(await moduleUrl('chemistrySettings'))
+const { buildPatentTasks } = await import(await moduleUrl('patentTasks'))
+const { taskRole } = await import(await moduleUrl('taskRoles'))
 
 async function capture(action) {
   const previous = globalThis.fetch
@@ -123,4 +125,44 @@ test('automatic draft download requests the exact version and rejects an unexpec
     valid = false
     await assert.rejects(() => drafts.previewDocument('p', 'draft', 3), /формата/)
   } finally { globalThis.fetch = previous }
+})
+
+test('one application assigns scientific gaps and patent review to separate roles without losing issues', () => {
+  const draft = { id: 'd', version: 2, status: 'REVIEW_REQUIRED', automatic: {}, issues: [
+    { code: 'PREPARATION_NOT_DESCRIBED', compound_id: 'compound-1' },
+    { code: 'RESULT_LINK_REVIEW_REQUIRED', record_id: 'result-1' },
+    { code: 'NO_MARKUSH_VARIANTS' },
+    { code: 'SOURCE_TRANSLATION_REQUIRED' },
+    { code: 'COVERAGE_MISMATCH', stage: 'markush_validation' },
+    { code: 'FORMULA_CRITERIA_NOT_SUPPORTED', stage: 'markush_validation' },
+    { code: 'COMMON_CLAIM_SCOPE_REVIEW_REQUIRED' },
+    { code: 'AUTOMATIC_DRAFT_REVIEW_REQUIRED' },
+    { code: 'ROUNDTRIP_MISMATCH' },
+    { code: 'NEW_UNCLASSIFIED_DOCUMENT_ISSUE' },
+  ] }
+  const all = buildPatentTasks(draft)
+  assert.deepEqual(all.filter((item) => item.role === 'chemist').map((item) => item.code), [
+    'PREPARATION_NOT_DESCRIBED', 'RESULT_LINK_REVIEW_REQUIRED', 'NO_MARKUSH_VARIANTS',
+    'SOURCE_TRANSLATION_REQUIRED', 'COVERAGE_MISMATCH',
+  ])
+  assert.deepEqual(all.filter((item) => item.role === 'patent').map((item) => item.code), [
+    'FORMULA_CRITERIA_NOT_SUPPORTED', 'COMMON_CLAIM_SCOPE_REVIEW_REQUIRED',
+    'AUTOMATIC_DRAFT_REVIEW_REQUIRED', 'ROUNDTRIP_MISMATCH', 'NEW_UNCLASSIFIED_DOCUMENT_ISSUE',
+  ])
+  assert.equal(all.length, draft.issues.length)
+})
+
+test('export findings preserve scientific ownership while document validation stays with the patent reviewer', () => {
+  const draft = { id: 'd', version: 3, status: 'REVIEW_REQUIRED', english_content: [], issues: [] }
+  const report = { job_status: 'SUCCEEDED', report: { draft_id: 'd', draft_version: 3, issues: [
+    { code: 'NO_CONFIRMED_ACTIVITY', severity: 'CRITICAL' },
+    { code: 'SYNTHESIS_COMPLETENESS_LOSS', remediation_stage: 'annotation', compound_id: 'c1' },
+    { code: 'SYNTHESIS_COMPLETENESS_LOSS', remediation_stage: 'docx', compound_id: 'c2' },
+  ] } }
+  const tasks = buildPatentTasks(draft, report)
+  assert.deepEqual(tasks.map((item) => item.role), ['chemist', 'chemist', 'patent'])
+  assert.ok(tasks.every((item) => item.action === 'report'))
+  assert.equal(buildPatentTasks(draft, null).find((item) => item.code === 'EXPORT_VALIDATION_REQUIRED').role, 'patent')
+  assert.equal(taskRole({ code: 'FAILED_JOB', stage: 'parsing' }), 'chemist')
+  assert.equal(taskRole({ code: 'FAILED_JOB', stage: 'patent_draft' }), 'patent')
 })

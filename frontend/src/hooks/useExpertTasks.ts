@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { reviews, type DiscoveryState, type ReviewCase, type Diagnostic } from '../api/reviews'
 import type { Preparation } from '../api/preparation'
+import { taskRole } from '../api/taskRoles'
 
 export function useExpertTasks(context: Preparation | null, preparationStatus: string) {
   const [discovery, setDiscovery] = useState<DiscoveryState | null>(null)
@@ -58,9 +59,11 @@ export function useExpertTasks(context: Preparation | null, preparationStatus: s
   const questions = discovery?.questions.filter((question) =>
     !discovery.answers[question.id] && question.status !== 'DEFERRED_TO_MATCH_REVIEW') ?? []
   const openCases = cases.filter((item) => !['CONFIRMED_EXPERT', 'REJECTED'].includes(item.status))
+  const chemicalDiagnostics = diagnostics.filter((item) => taskRole(item) === 'chemist')
   return {
-    discovery, questions, cases, diagnostics, loading, error, notice,
-    count: questions.length + openCases.length,
+    discovery, questions, cases, diagnostics: chemicalDiagnostics,
+    patentDiagnostics: diagnostics.filter((item) => taskRole(item) === 'patent'), loading, error, notice,
+    count: questions.length + openCases.length + chemicalDiagnostics.length,
     progress: cases.length ? Math.round((cases.length - openCases.length) / cases.length * 100) : 0,
     refresh: (message = '') => {
       setNotice(message)

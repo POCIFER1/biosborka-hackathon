@@ -3,13 +3,21 @@ import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import {
   reviews, citationStart, type DiscoveryQuestion, type DiscoveryState,
-  type ReviewCase, type ReviewContext, type Relation, type ReviewStatus,
+  type ReviewCase, type ReviewContext, type Relation, type ReviewStatus, type Diagnostic,
 } from '../api/reviews'
 import type { useExpertTasks } from '../hooks/useExpertTasks'
 import type { usePreparation } from '../hooks/usePreparation'
 
 type Tasks = ReturnType<typeof useExpertTasks>
 type Preparation = ReturnType<typeof usePreparation>
+
+export function DiagnosticTasks({ items }: { items: Diagnostic[] }) {
+  return <div className="issue-list">{items.map((item, index) => (
+    <article className="panel issue-card" key={item.id ?? item.run_id ?? index}>
+      <div><h2>{item.code}</h2><p>{item.original_name ?? item.stage}</p><p>{item.message}</p></div>
+    </article>
+  ))}</div>
+}
 
 function ReviewerFields() {
   return (
@@ -290,12 +298,8 @@ export default function ExpertTasks({ tasks, preparation, preparationCurrent }: 
           {context?.phase === 'match' && tasks.cases.map((item) => (
             <MatchCard key={`${context.runId}-${item.id}-${item.version}`} item={item} projectId={context.projectId} runId={context.runId} onChanged={tasks.refresh} />
           ))}
-          {tasks.diagnostics.map((item, index) => (
-            <article className="panel issue-card" key={item.id ?? item.run_id ?? index}>
-              <div><h2>{item.code}</h2><p>{item.original_name ?? item.stage}</p><p>{item.message}</p></div>
-            </article>
-          ))}
         </div>
+        {!!tasks.diagnostics.length && <DiagnosticTasks items={tasks.diagnostics} />}
     </section>
   )
 }

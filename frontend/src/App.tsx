@@ -25,7 +25,7 @@ import ProjectHistory from './components/ProjectHistory'
 import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
 import DraftFormulaPriorities from './components/DraftFormulaPriorities'
-import ExpertTasks from './components/ExpertTasks'
+import ExpertTasks, { DiagnosticTasks } from './components/ExpertTasks'
 import { useExpertTasks } from './hooks/useExpertTasks'
 import { latestSourceIds, preparationMatchesFiles } from './api/preparation'
 import { usePreparation } from './hooks/usePreparation'
@@ -65,8 +65,8 @@ export default function App() {
 
   const content = roleContent[role]
   const tasks = useExpertTasks(preparation.context, preparationCurrent || preparation.busy ? preparation.status : 'idle')
-  const patentTasks = usePatentTasks(projectId, page === 'issues' || (role === 'patent' && page === 'overview'))
-  const openIssues = role === 'chemist' ? tasks.count : patentTasks.tasks.length
+  const patentTasks = usePatentTasks(projectId, page === 'issues' || page === 'overview', role)
+  const openIssues = patentTasks.tasks.length + (role === 'chemist' ? tasks.count : tasks.patentDiagnostics.length)
   const progress = role === 'chemist' ? tasks.progress : patentTasks.progress
 
   function switchRole(next: Role) {
@@ -129,12 +129,15 @@ export default function App() {
               <h1 className="subpage-title">{pageTitle(role, page)}</h1>
 
               {page === 'materials' && <MaterialsUpload materials={materials} application={automaticApplication} processing={preparation.busy} preparation={preparation.context} onTasks={() => setPage('issues')} />}
-              {page === 'issues' && (
-                role === 'chemist' ? <>{patentTasks.draft?.automatic && <PatentTasks workspace={patentTasks} onOpenDraft={() => setPage('materials')} />}<ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} /></> : <PatentTasks
-                  workspace={patentTasks}
-                  onOpenDraft={(draftId) => { patentTasks.select(draftId); setPage('draft') }}
-                />
-              )}
+              {page === 'issues' && <div className="content-stack">
+                <PatentTasks workspace={patentTasks} onOpenDraft={(draftId) => {
+                  if (role === 'chemist') setPage('materials')
+                  else { patentTasks.select(draftId); setPage('draft') }
+                }} />
+                {role === 'chemist'
+                  ? <ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} />
+                  : !!tasks.patentDiagnostics.length && <DiagnosticTasks items={tasks.patentDiagnostics} />}
+              </div>}
               {page === 'history' && (projectId ? <ProjectHistory
                 key={projectId}
                 projectId={projectId}
@@ -261,7 +264,7 @@ function OverviewScreen({
             <span className="stat-icon"><ListChecks aria-hidden="true" /></span>
             <h2>Мои задачи</h2>
           </div>
-          <strong className="metric">{role === 'patent' && (patentWorkspace.loading || patentWorkspace.error) ? '—' : openIssues}</strong>
+          <strong className="metric">{patentWorkspace.loading || patentWorkspace.error ? '—' : openIssues}</strong>
           <p>Требуют внимания</p>
           <button type="button" className="text-button" onClick={onOpenIssues}>
             Открыть задачи <ArrowRight aria-hidden="true" />

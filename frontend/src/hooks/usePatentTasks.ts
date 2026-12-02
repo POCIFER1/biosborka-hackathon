@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react'
 import { drafts, type Draft, type DraftSummary } from '../api/drafts'
 import { exportsApi, canAcceptExport, type ExportReport } from '../api/exports'
 import { buildPatentTasks, type PatentTask } from '../api/patentTasks'
+import type { Role } from '../types/project'
 
-export function usePatentTasks(projectId: string | undefined, active: boolean) {
+export function usePatentTasks(projectId: string | undefined, active: boolean, role: Role) {
   const [items, setItems] = useState<DraftSummary[]>([])
   const [draft, setDraft] = useState<Draft | null>(null)
   const [report, setReport] = useState<ExportReport | null>(null)
@@ -73,7 +74,7 @@ export function usePatentTasks(projectId: string | undefined, active: boolean) {
   const passed = !!draft && draft.status !== 'STALE' && canAcceptExport(report, draft.id, draft.version)
   const completed = passed ? report?.acceptance ? 2 : 1 : 0
   return {
-    items, draft, report, tasks, loading, error, completed,
+    items, draft, report, tasks: tasks.filter((task) => task.role === role), role, loading, error, completed,
     progress: completed * 50,
     refresh: () => setRevision((value) => value + 1),
     select: (id: string) => {
