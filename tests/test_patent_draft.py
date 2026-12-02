@@ -10,7 +10,7 @@ from backend.app.domain import Problem
 from backend.app.knowledge_types import ContextBundle, fallback_for
 from backend.app.markush_engine import RDKitMarkushEngine
 from backend.app.markush_types import MarkushModel
-from backend.app.patent_generation import build_draft
+from backend.app.patent_generation import CAPTIONS, build_draft, definition_text, formula_definition
 from backend.app.patent_prose import PROMPT_VERSION, summary_suggestion
 from backend.app.patent_types import ActivityProfile, DraftRequest
 from backend.app.sar import assay_context
@@ -21,6 +21,31 @@ PROFILE = {
     "bands": [{"label": "A", "upper": "10"},
               {"label": "B", "lower": "10", "lower_inclusive": True}],
 }
+
+
+@pytest.mark.parametrize(("structures", "core"), [
+    (["FC1C(Cl)CCO1", "FC1C(Cl)COC1"], "[*:1]C(F)C(Cl)[*:2]"),
+    (["c1ccccc1Cn1cccc1", "c1ccccc1Cn1ccc(C)c1"], "c1ccccc1C[#7]"),
+])
+def test_observed_paired_groups_keep_their_ports_in_patent_definition_and_docx(structures, core):
+    from io import BytesIO
+    from docx import Document
+    from backend.app.patent_docx import assemble_docx
+    from backend.app.patent_generation import depict, formula_picture
+
+    variant = generate(inputs(structures, core))["variants"][0]
+    model = MarkushModel.model_validate(variant["model"])
+    assert model.group_ports is not None and model.group_kinds is None
+    definition = formula_definition(model, CAPTIONS["en"])
+    text = definition_text(definition, CAPTIONS["en"])
+    assert definition["group_ports"] == model.group_ports
+    assert all(group in text for group in model.group_ports)
+    block = {"kind": "formula", "definition": definition, "text": text,
+             "image_png": formula_picture(model, depict)}
+    document = Document(BytesIO(assemble_docx({"claims": [], "sections": [
+        {"name": "DETAILED DESCRIPTION", "blocks": [block]}]}, "en")))
+    assert len(document.inline_shapes) == 1
+    assert all(group in '\n'.join(p.text for p in document.paragraphs) for group in model.group_ports)
 
 
 def observation(qualifier, value, upper=None, *, unit="uM", endpoint="IC50"):

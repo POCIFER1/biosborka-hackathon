@@ -137,8 +137,8 @@ def formula_definition(model: MarkushModel, captions: dict) -> dict:
         "combination_rule": captions["observed" if model.level == "A" else "combined"],
         "stereo_policy": model.stereo_policy, "stereo_description": captions["stereo"],
         "stereo_reference_combinations": model.observed_combinations,
-        **({"group_ports": model.group_ports, "group_kinds": model.group_kinds}
-           if model.group_kinds is not None else {}),
+        **({"group_ports": model.group_ports} if model.group_ports is not None else {}),
+        **({"group_kinds": model.group_kinds} if model.group_kinds is not None else {}),
     }
 
 
@@ -158,7 +158,7 @@ def definition_text(definition: dict, captions: dict, *, list_permitted: bool = 
             lines.append(captions["site"].format(site=group, bond=definition["sites"][group]["bond"],
                                                  members=", ".join(members)))
         else:
-            kind = definition["group_kinds"].get(group)
+            kind = (definition.get("group_kinds") or {}).get(group)
             lines.append(captions["paired" if list_permitted else "paired_table"].format(
                 site=group, kind=captions[kind.lower() if kind else "paired_group"],
                 ports=", ".join(f"{port} ({definition['sites'][port]['bond']})" for port in ports),

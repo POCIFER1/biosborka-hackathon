@@ -41,6 +41,16 @@ export function useChemistry(projectId: string, matchRunId: string) {
     localStorage.setItem(key, JSON.stringify(next))
     setWorkflow(next)
   }, [key])
+  useEffect(() => {
+    function sync() {
+      try {
+        const next = JSON.parse(localStorage.getItem(key) ?? '{}')
+        if (typeof next.analysisId === 'string') setWorkflow(next)
+      } catch { setMessage('Не удалось получить автоматически подготовленные формулы.') }
+    }
+    window.addEventListener('patentflow:chemistry-ready', sync)
+    return () => window.removeEventListener('patentflow:chemistry-ready', sync)
+  }, [key])
 
   useEffect(() => {
     const controller = new AbortController()

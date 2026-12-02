@@ -246,6 +246,45 @@ def create_app(
                 raise Problem("RUN_NOT_FOUND", "Run does not exist", 404)
             return job
 
+    @app.post("/projects/{project_id}/automatic-applications", status_code=202)
+    def automatic_application(project_id: UUID, body: RunInput):
+        from backend.app.automatic_applications import start_application
+        return start_application(sessions, storage, project_id, body.source_ids,
+                                 extractor_version=extractor_version)
+
+    @app.get("/projects/{project_id}/automatic-applications/{application_id}")
+    def automatic_application_state(project_id: UUID, application_id: UUID):
+        from backend.app.automatic_applications import application_row, application_output
+        with sessions() as db:
+            return application_output(db, application_row(db, project_id, application_id))
+
+    @app.post("/projects/{project_id}/automatic-applications/{application_id}/retry")
+    def retry_automatic_application(project_id: UUID, application_id: UUID):
+        from backend.app.automatic_applications import application_row, application_output, begin_document_version
+        with sessions.begin() as db:
+            require_project(db, project_id, lock=True)
+            item = application_row(db, project_id, application_id)
+            if item.status not in {"FAILED", "NEEDS_REVIEW"}:
+                raise Problem("AUTOMATIC_RETRY_UNAVAILABLE", "This draft is not awaiting retry", 409)
+            begin_document_version(db, item)
+            item.workflow = {key: value for key, value in item.workflow.items() if key != 'fallback_render_id'}
+            phase = item.workflow["phase"]
+            if phase == "render":
+                from backend.app.automatic_draft import enqueue_automatic_render
+                state = {key: value for key, value in item.workflow.items() if key != "render_id"}
+                state["phase"] = "validation"
+                job = enqueue_automatic_render(db, item, state, llm_version=extractor_version)
+                item.workflow = {**item.workflow, "render_id": str(job.id)}
+            job_ids = item.workflow.get(f"{phase}_ids", [])
+            if item.workflow.get(f"{phase}_id"):
+                job_ids = [item.workflow[f"{phase}_id"]]
+            for job_id in job_ids:
+                job = db.get(Job, UUID(job_id), with_for_update=True)
+                if job.status == "FAILED":
+                    job.status, job.attempts, job.error, job.lease_until = "QUEUED", 0, None, None
+            item.status, item.issue = "PROCESSING", None
+            return application_output(db, item)
+
     @app.post("/runs/{run_id}/parse", status_code=202, response_model=RunOutput)
     def parse(run_id: UUID, response: Response, body: ParseSettings | None = None):
         with sessions.begin() as db:
@@ -536,6 +575,24 @@ def create_app(
     def draft(project_id: UUID, draft_id: UUID, version: int | None = Query(None, ge=1)):
         with sessions() as db:
             return get_draft(db, project_id, draft_id, version)
+
+    @app.get(drafts_path + "/{draft_id}/preview-document", response_class=Response)
+    def automatic_preview_document(project_id: UUID, draft_id: UUID, version: int = Query(ge=1)):
+        from backend.app.automatic_applications import application_row, get_automatic_draft
+        from backend.app.patent_docx import assemble_docx
+        from backend.app.patent_english import stored_transform
+        with sessions() as db:
+            item = application_row(db, project_id, draft_id)
+            payload = get_automatic_draft(db, item, version)
+        if payload.get('material_document'):
+            from backend.app.material_document import assemble_available
+            content = assemble_available(payload)
+        else:
+            content = assemble_docx(payload, "en", text_transform=stored_transform(payload))
+        return Response(content, media_type=DOCX_MEDIA_TYPE, headers={
+            "Content-Disposition": f'attachment; filename="automatic-draft-{draft_id}-v{version}.docx"',
+            "Cache-Control": "no-store",
+        })
 
     @app.patch(drafts_path + "/{draft_id}", status_code=201)
     def revise_draft(project_id: UUID, draft_id: UUID, body: DraftEdit):

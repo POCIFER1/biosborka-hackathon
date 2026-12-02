@@ -39,6 +39,10 @@ export function usePatentTasks(projectId: string | undefined, active: boolean) {
         setReport(null)
         setTasks(current ? buildPatentTasks(current) : [])
         if (current) {
+          if (current.automatic) {
+            if (current.automatic.status === 'PROCESSING' || current.automatic.status === 'NEEDS_REVIEW') timer = setTimeout(() => void load(), 2000)
+            return
+          }
           const validationId = localStorage.getItem(`patentflow.export.${projectId}.${current.id}.${current.version}`)
           if (validationId) {
             const validation = await exportsApi.report(projectId!, current.id, validationId, controller.signal)

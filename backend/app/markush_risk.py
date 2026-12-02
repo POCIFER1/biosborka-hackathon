@@ -150,3 +150,45 @@ def draft_formula_priorities(db, draft, status):
                        "uses": fact.get("permitted_uses", ["DESCRIPTION", "CLAIMS"]),
                        "risk": assess_formula_risk(report, formula_context)})
     return sorted(result, key=lambda item: ORDER[item["risk"]["level"]])
+
+
+def automatic_formula_priorities(db, application, payload):
+    """Keep candidate risk current without turning a draft into an approval."""
+    from uuid import UUID
+    from sqlalchemy import select
+
+    from backend.app.db import MarkushVariant
+    from backend.app.domain import Problem
+    from backend.app.markush_review import review_state
+    from backend.app.markush_types import MarkushModel
+    from backend.app.patent_final_checks import disclosure_gaps
+
+    states, result = {}, []
+    for saved in payload.get("formula_priorities", []):
+        variant = db.scalar(select(MarkushVariant).filter_by(
+            project_id=application.project_id, id=UUID(saved["variant_id"])))
+        state = {"reviews": [], "variants": []}
+        if variant is not None:
+            if variant.run_id not in states:
+                try:
+                    states[variant.run_id] = review_state(db, application.project_id, variant.run_id)
+                except Problem as error:
+                    if error.status not in {404, 409}:
+                        raise
+                    states[variant.run_id] = state
+            state = states[variant.run_id]
+        context = {**state, "reviews": [
+            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            for item in state.get("reviews", [])
+        ], "disclosure_gaps": disclosure_gaps(payload)}
+        if application.status == "SUPERSEDED":
+            context["status"] = "STALE"
+        fact = payload["fact_map"].get(saved["fact_id"], {})
+        model = MarkushModel.model_validate(variant.payload["model"]).model_dump(mode="json", exclude_none=True) if variant else None
+        if fact.get("model") != model:
+            context["issues"] = [*context.get("issues", []), {
+                "code": "FORMULA_MODEL_MISMATCH", "severity": "CRITICAL",
+            }]
+        report = next((item for item in state["variants"] if item["variant_id"] == saved["variant_id"]), None)
+        result.append({**saved, "risk": assess_formula_risk(report, context)})
+    return sorted(result, key=lambda item: ORDER[item["risk"]["level"]])

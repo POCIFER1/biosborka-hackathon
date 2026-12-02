@@ -7,6 +7,7 @@ import type { Context } from '../api/knowledge'
 import KnowledgeSearch from './KnowledgeSearch'
 import DraftOptions from './DraftOptions'
 import RestoreDraftBlock from './RestoreDraftBlock'
+import AutomaticDraftActions from './AutomaticDraftActions'
 import PatentCriteriaReview from './PatentCriteriaReview'
 import DraftExport from './DraftExport'
 import { useDrafts } from '../hooks/useDrafts'
@@ -47,7 +48,7 @@ function BlockEditor({ block, draft, projectId, onUpdated }: {
   }
   return (
     <form className="content-stack" onSubmit={(event) => void submit(event)}>
-      <fieldset disabled={busy || draft.status === 'STALE'}>
+      <fieldset disabled={busy || draft.status === 'STALE' || (!!draft.automatic && draft.automatic.status !== 'READY_FOR_REVIEW')}>
         <label>Текст блока на английском<textarea required maxLength={4000} rows={6} value={text} onChange={(event) => setText(event.target.value)} /></label>
         <fieldset><legend>Факты, подтверждающие текст</legend>
           {block.allowed_fact_ids?.map((id) => (
@@ -101,8 +102,8 @@ function BlockView({ block, draft }: { block: DraftBlock; draft: Draft }) {
   )
 }
 
-export default function DraftWorkspace({ projectId, matchRunId, mode }: {
-  projectId: string; matchRunId?: string; mode: 'draft' | 'editor' | 'claims'
+export default function DraftWorkspace({ projectId, matchRunId, mode, onOpenTasks }: {
+  projectId: string; matchRunId?: string; mode: 'draft' | 'editor' | 'claims'; onOpenTasks: () => void
 }) {
   const workspace = useDrafts(projectId)
   const [criteriaNotice, setCriteriaNotice] = useState('')
@@ -186,20 +187,21 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
         setCriteriaNotice('Источник выбран. Он будет использован при создании следующего черновика.')
       }} />
       {draft && <>
+        {draft.automatic && <AutomaticDraftActions projectId={projectId} draft={draft} onRefresh={workspace.refresh} onTasks={onOpenTasks} />}
         {!!draft.prose_suggestions?.length && <section className="panel content-stack"><h2>Предложения текста для проверки</h2>
           {draft.prose_suggestions.map((item, index) => <article key={index}><p>{documentText(draft, item.text)}</p><p>Факты — {item.fact_ids.join(', ')}</p></article>)}
           <p>Проверьте формулировку по источникам перед переносом в редактируемый блок заявки.</p>
         </section>}
-        <PatentCriteriaReview key={`criteria-${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onSaved={() => {
+        {!draft.automatic && <PatentCriteriaReview key={`criteria-${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onSaved={() => {
           setCriteriaNotice('Экспертная оценка сохранена. Состояние утверждения и черновика обновлено.')
           setRevision((value) => value + 1)
           workspace.refresh()
-        }} />
-        <DraftExport key={`${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onStale={workspace.refresh} />
+        }} />}
+        {!draft.automatic && <DraftExport key={`${draft.id}-${draft.version}`} projectId={projectId} draft={draft} onStale={workspace.refresh} />}
         <section className="panel content-stack">
           <h2>{draft.english_content ? draft.document_title ?? 'Patent application draft' : 'Черновик предыдущей версии'}</h2>
           <p>Версия {draft.version} · {draft.status}</p>
-          {mode === 'draft' && draft.english_content && <button type="button" className="secondary-button" onClick={() => setEditing((value) => !value)}>{editing ? 'Просмотреть документ' : 'Редактировать текст'}</button>}
+          {mode === 'draft' && draft.english_content && <button type="button" className="secondary-button" disabled={!!draft.automatic && draft.automatic.status !== 'READY_FOR_REVIEW'} onClick={() => setEditing((value) => !value)}>{editing ? 'Просмотреть документ' : 'Редактировать текст'}</button>}
           {draft.status === 'STALE' && <p>Черновик устарел. Требуется актуальное утверждение формулы и новая генерация. {draft.stale_reason}</p>}
           {!!draft.issues.length && <details><summary>Замечания к черновику — {draft.issues.length}</summary>
             <ul>{draft.issues.map((item, index) => <li key={index}>{item.code}<pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(item, null, 2)}</pre></li>)}</ul>
@@ -219,7 +221,7 @@ export default function DraftWorkspace({ projectId, matchRunId, mode }: {
             <h2>{section.name}</h2>
             {section.blocks.map((block) => <article className="content-stack" key={block.id}>
               <BlockView block={block} draft={draft} />
-              <RestoreDraftBlock projectId={projectId} draft={draft} blockId={block.id} onUpdated={workspace.updated} />
+              {!draft.automatic && <RestoreDraftBlock projectId={projectId} draft={draft} blockId={block.id} onUpdated={workspace.updated} />}
               {editableBlock(block) && <details open={mode === 'editor'}>
                 <summary>Редактировать текст</summary>
                 <BlockEditor key={`${draft.id}-${draft.version}-${block.id}`} block={block} draft={draft} projectId={projectId} onUpdated={workspace.updated} />

@@ -93,3 +93,34 @@ test('rule normalization preserves source assignments and does not mutate the fo
   assert.equal(analysisSettings(form).similarity, .8)
   assert.equal(analysisSettings(form).fingerprint_radius, 2)
 })
+
+test('automatic application pins the uploaded source set and retries the saved workflow', async () => {
+  const calls = await capture(async () => {
+    await api.automaticStart('p', ['source-v1', 'source-v2'])
+    await api.automatic('p', 'draft')
+    await api.automaticRetry('p', 'draft')
+  })
+  assert.equal(calls[0].path, '/api/projects/p/automatic-applications')
+  assert.deepEqual(calls[0].body, { source_ids: ['source-v1', 'source-v2'] })
+  assert.equal(calls[1].path, '/api/projects/p/automatic-applications/draft')
+  assert.equal(calls[2].path, '/api/projects/p/automatic-applications/draft/retry')
+  assert.equal(calls[2].method, 'POST')
+})
+
+test('automatic draft download requests the exact version and rejects an unexpected file', async () => {
+  const previous = globalThis.fetch
+  const paths = []
+  let valid = true
+  globalThis.fetch = async (path) => {
+    paths.push(path)
+    return new Response('document bytes', { headers: { 'Content-Type': valid
+      ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      : 'text/html' } })
+  }
+  try {
+    assert.ok((await drafts.previewDocument('p', 'draft', 3)).size > 0)
+    assert.equal(paths[0], '/api/projects/p/drafts/draft/preview-document?version=3')
+    valid = false
+    await assert.rejects(() => drafts.previewDocument('p', 'draft', 3), /формата/)
+  } finally { globalThis.fetch = previous }
+})

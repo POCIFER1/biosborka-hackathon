@@ -20,6 +20,7 @@ export const navigation: Record<Role, NavItem[]> = {
   chemist: [
     commonOverview,
     { id: 'materials', label: 'Материалы', icon: FolderOpen },
+    { id: 'draft', label: 'Черновики заявок', icon: FileText },
     { id: 'editor', label: 'Редактор заявки', icon: PenSquare },
     { id: 'issues', label: 'Мои задачи', icon: ListChecks },
     { id: 'markush', label: 'Формулы Маркуша', icon: Hexagon },

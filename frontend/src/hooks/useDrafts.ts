@@ -32,6 +32,16 @@ export function useDrafts(projectId: string) {
   const persist = useCallback((selection?: string, pending?: Generation) => {
     localStorage.setItem(key, JSON.stringify({ selected: selection, generation: pending }))
   }, [key])
+  useEffect(() => {
+    function selectSaved() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(key) ?? '{}')
+        if (typeof saved.selected === 'string') { setDraft(null); setSelected(saved.selected); setGeneration(undefined); setRevision((n) => n + 1) }
+      } catch { setMessage('Не удалось открыть выбранный черновик.') }
+    }
+    window.addEventListener('patentflow:draft-selected', selectSaved)
+    return () => window.removeEventListener('patentflow:draft-selected', selectSaved)
+  }, [key])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -70,6 +80,20 @@ export function useDrafts(projectId: string) {
           all.push(...page)
         } while (page.length === 100)
         const id = selected ?? all[0]?.id
+        if (id && localStorage.getItem(`patentflow.automatic.${projectId}`) === id) {
+          const application = await api.automatic(projectId, id, controller.signal)
+          if (controller.signal.aborted) return
+          if (!application.document_ready) {
+            setItems(all); setDraft(null)
+            if (application.status === 'SUPERSEDED') {
+              setBusy(false); setMessage('Этот запуск заменён новым набором материалов. Выберите готовую заявку из списка.')
+              return
+            }
+            setMessage('Формируется итоговая заявка. Обработка научных документов может занять несколько минут.')
+            timer = setTimeout(() => void load(), 1500)
+            return
+          }
+        }
         const current = id ? await drafts.get(projectId, id, undefined, controller.signal) : null
         if (controller.signal.aborted) return
         setItems(all)
@@ -80,6 +104,7 @@ export function useDrafts(projectId: string) {
         }
         setMessage(current ? 'Черновик загружен.' : restored.error || 'Черновиков пока нет.')
         setBusy(false)
+        if (current?.automatic?.status === 'PROCESSING' || current?.automatic?.status === 'NEEDS_REVIEW') timer = setTimeout(() => void load(), 2000)
       } catch (error) {
         if (!controller.signal.aborted) {
           setMessage(error instanceof Error ? error.message : 'Не удалось загрузить черновик.')

@@ -111,6 +111,8 @@ class Worker:
 
 
 def main() -> None:
+    from backend.app.automatic_applications import AutomaticApplicationCoordinator
+    from backend.app.automatic_draft import AutomaticDraftWorker
     from backend.app.chemical_analysis import AnalysisWorker
     from backend.app.discovery_jobs import DiscoveryWorker
     from backend.app.knowledge import ContextWorker
@@ -127,6 +129,7 @@ def main() -> None:
     sessions, storage = runtime()
     extractor = configured_extractor()
     workers = (
+        AutomaticApplicationCoordinator(sessions, storage, llm=extractor),
         Worker(sessions, storage),
         DiscoveryWorker(sessions, storage, llm=extractor),
         ParseWorker(sessions, storage, llm=extractor),
@@ -136,6 +139,7 @@ def main() -> None:
         MarkushWorker(sessions, storage),
         MarkushValidationWorker(sessions, storage),
         DraftWorker(sessions, storage, llm=extractor),
+        AutomaticDraftWorker(sessions, storage, llm=extractor),
         ExportWorker(sessions, storage),
     )
     while True:

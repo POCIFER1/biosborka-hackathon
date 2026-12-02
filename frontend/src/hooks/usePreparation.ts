@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { api, type SourceFile } from '../api/client'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, type SourceFile, type AutomaticApplication } from '../api/client'
 import {
   advancePreparation, phaseLabels, latestSourceIds,
   type Preparation, type PreparationResult,
@@ -115,9 +115,23 @@ export function usePreparation() {
       setStartingRun(false)
     }
   }
+  const syncAutomatic = useCallback((application: AutomaticApplication) => {
+    const flow = application.workflow
+    const phase = flow.match_id ? 'match' : flow.parse_id && flow.phase !== 'discovery' ? 'parse' : flow.discovery_id ? 'discovery' : 'intake'
+    const runId = phase === 'match' ? flow.match_id : phase === 'parse' ? flow.parse_id : phase === 'discovery' ? flow.discovery_id : flow.intake_id
+    if (!runId) return
+    const next: Preparation = { projectId: application.project_id, runId, phase,
+      needsReview: application.status === 'NEEDS_REVIEW', sourceIds: application.source_ids,
+      discoveryRunId: flow.discovery_id, parseRunId: flow.parse_id }
+    localStorage.setItem(storageKey, JSON.stringify(next))
+    setSession(null); setContext(next)
+    setStatus(phase === 'match' ? 'ready' : application.status === 'NEEDS_REVIEW' ? 'needs_review' : application.status === 'FAILED' ? 'failed' : 'running')
+    setCompleted(phase === 'match' ? 4 : phases.indexOf(phase))
+    setMessage(phase === 'match' ? 'Материалы подготовлены автоматически.' : application.issue?.message ?? `${phaseLabels[phase]}…`)
+  }, [])
 
   return {
-    status, message, completed, context,
+    status, message, completed, context, syncAutomatic,
     continueDiscovery: (projectId: string, runId: string) => {
       const next: Preparation = {
         projectId, runId, discoveryRunId: runId, phase: 'discovery', needsReview: false,

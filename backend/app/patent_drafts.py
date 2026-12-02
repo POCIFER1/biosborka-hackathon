@@ -3,7 +3,7 @@ from copy import deepcopy
 from time import monotonic
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, union_all
 from sqlalchemy.orm import Session, load_only
 
 from backend.app.db import DatasetRevision, ExtractedRecord, Job, PatentDraft
@@ -136,24 +136,39 @@ def draft_output(row: PatentDraft, status: dict) -> dict:
 
 
 def list_drafts(db: Session, project_id: UUID, limit: int, offset: int) -> list[dict]:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import automatic_summary, has_published_document
     require_project(db, project_id, lock=True)
     latest = select(PatentDraft.id, func.max(PatentDraft.version).label("version")).where(
         PatentDraft.project_id == project_id,
     ).group_by(PatentDraft.id).subquery()
-    rows = list(db.scalars(select(PatentDraft).join(
+    manual = select(PatentDraft.id.label("id"), PatentDraft.created_at.label("created_at"), literal(False).label("automatic")).join(
         latest, (latest.c.id == PatentDraft.id) & (latest.c.version == PatentDraft.version),
-    ).options(load_only(PatentDraft.project_id, PatentDraft.approval_id,
-                        PatentDraft.dataset_revision_id, PatentDraft.created_at)).order_by(
-        PatentDraft.created_at.desc(), PatentDraft.id,
-    ).limit(limit).offset(offset)))
-    statuses = {}
-    for row in rows:
-        if row.approval_id not in statuses:
-            statuses[row.approval_id] = draft_status(db, row)
-    return [draft_output(row, statuses[row.approval_id]) for row in rows]
+    )
+    automatic = select(AutomaticApplication.id.label("id"), AutomaticApplication.created_at.label("created_at"), literal(True).label("automatic")).where(AutomaticApplication.project_id == project_id, has_published_document())
+    combined = union_all(manual, automatic).subquery()
+    selected = db.execute(select(combined).order_by(combined.c.created_at.desc(), combined.c.id).limit(limit).offset(offset))
+    result, statuses = [], {}
+    for key, _, auto in selected:
+        if auto:
+            result.append(automatic_summary(db, db.get(AutomaticApplication, key))[0])
+        else:
+            row = db.scalar(select(PatentDraft).filter_by(project_id=project_id, id=key)
+                .options(load_only(PatentDraft.project_id, PatentDraft.approval_id,
+                                   PatentDraft.dataset_revision_id, PatentDraft.created_at))
+                .order_by(PatentDraft.version.desc()).limit(1))
+            if row.approval_id not in statuses:
+                statuses[row.approval_id] = draft_status(db, row)
+            result.append(draft_output(row, statuses[row.approval_id]))
+    return result
 
 
 def get_draft(db: Session, project_id: UUID, draft_id: UUID, version: int | None) -> dict:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import get_automatic_draft
+    automatic = db.get(AutomaticApplication, draft_id)
+    if automatic and automatic.project_id == project_id:
+        return get_automatic_draft(db, automatic, version)
     from backend.app.markush_risk import draft_formula_priorities
     row = draft_row(db, project_id, draft_id, version)
     status = draft_status(db, row)
@@ -162,6 +177,11 @@ def get_draft(db: Session, project_id: UUID, draft_id: UUID, version: int | None
 
 
 def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -> dict:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import edit_automatic_draft
+    automatic = db.get(AutomaticApplication, draft_id)
+    if automatic and automatic.project_id == project_id:
+        return edit_automatic_draft(db, automatic, edit)
     require_project(db, project_id, lock=True)
     current = draft_row(db, project_id, draft_id, None)
     require_approved_markush(db, project_id, current.approval_id)

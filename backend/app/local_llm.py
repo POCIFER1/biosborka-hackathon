@@ -56,20 +56,29 @@ class OllamaExtractor:
         timeout = 25
         if prompt_version == ENGLISH_VERSION:
             options.update(num_ctx=8192, num_predict=4096)
-            timeout = 55
+            timeout = int(os.getenv('CHIMRAR_TRANSLATION_TIMEOUT_SECONDS', '90'))
         if prompt_version == AUTO_VERSION:
             options.update(num_ctx=8192, num_predict=4096)
             timeout = 55
         if prompt_version == GUIDANCE_VERSION:
             options.update(num_ctx=4096 if len(text) <= 3500 else 12288, num_predict=1600)
             timeout = 55
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text},
+        ]
+        if (prompt_version in {AUTO_VERSION, ENGLISH_VERSION}
+                and self.model.split('/')[-1].split(':')[0] == 'qwen3'
+                and 'instruct' not in self.model):
+            # Older hybrid Qwen3 templates unconditionally open <think> after
+            # the user message, even with think=False. Prefill the empty thinking
+            # block so structured output starts in the actual answer channel.
+            messages[0]['content'] += ' /no_think'
+            messages.append({'role': 'assistant', 'content': '<think>\n\n</think>\n\n'})
         payload = _ollama_post(self.port, "/api/chat", {
             "model": self.model, "stream": False, "think": prompt_version not in {AUTO_VERSION, ENGLISH_VERSION}, "format": schema,
             "options": options,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": text},
-            ],
+            "messages": messages,
         }, timeout=timeout)
         if payload.get("done") is not True or payload.get("done_reason") != "stop":
             raise ValueError("Local extractor response was incomplete")

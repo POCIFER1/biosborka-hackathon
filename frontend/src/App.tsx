@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
@@ -29,7 +29,9 @@ import { useExpertTasks } from './hooks/useExpertTasks'
 import { latestSourceIds, preparationMatchesFiles } from './api/preparation'
 import { usePreparation } from './hooks/usePreparation'
 import { useMaterials } from './hooks/useMaterials'
-import type { SourceFile } from './api/client'
+import { useAutomaticApplication } from './hooks/useAutomaticApplication'
+import type { AutomaticApplication, SourceFile } from './api/client'
+import MaterialDocument from './components/MaterialDocument'
 import './App.css'
 
 const acceptFiles = '.sdf,.csv,.xlsx,.docx,.pdf,.txt'
@@ -48,11 +50,19 @@ export default function App() {
   const projectId = materials.projectId
   const [tool, setTool] = useState<'profile' | 'notifications' | null>(null)
   const preparation = usePreparation()
+  const { syncAutomatic } = preparation
   const preparationCurrent = preparationMatchesFiles(preparation.context, selectedFiles)
+  const automatic = useAutomaticApplication(projectId, materials.automaticDraftId)
+  const automaticApplication = automatic.application
+  useEffect(() => {
+    if (automaticApplication && selectedFiles.length === automaticApplication.source_ids.length && selectedFiles.every((file) => automaticApplication.source_ids.includes(file.id))) {
+      syncAutomatic(automaticApplication)
+    }
+  }, [automaticApplication, selectedFiles, syncAutomatic])
 
   const content = roleContent[role]
   const tasks = useExpertTasks(preparation.context, preparationCurrent || preparation.busy ? preparation.status : 'idle')
-  const patentTasks = usePatentTasks(projectId, role === 'patent' && (page === 'overview' || page === 'issues'))
+  const patentTasks = usePatentTasks(projectId, page === 'issues' || (role === 'patent' && page === 'overview'))
   const openIssues = role === 'chemist' ? tasks.count : patentTasks.tasks.length
   const progress = role === 'chemist' ? tasks.progress : patentTasks.progress
 
@@ -91,6 +101,14 @@ export default function App() {
         <Sidebar role={role} page={page} count={openIssues} onNavigate={setPage} />
 
         <main className="main-content">
+          {automatic.message && <p role="alert">{automatic.message} <button type="button" className="text-button" onClick={automatic.refresh}>Обновить автоматическую заявку</button></p>}
+          {automaticApplication && page !== 'materials' && <section className="panel content-stack automatic-status" aria-live="polite">
+            <p>{automaticApplication.status === 'SUPERSEDED' ? 'Сохранена предыдущая версия заявки.' : !automaticApplication.document_ready ? 'Формируется итоговая заявка. Обработка может занять несколько минут.' : 'Заявка сформирована. Замечания и недостающие данные доступны в задачах.'}</p>
+            <button type="button" className="text-button" disabled={!automaticApplication.document_ready} onClick={() => {
+              localStorage.setItem(`patentflow.drafts.${projectId}`, JSON.stringify({ selected: automaticApplication.id }));
+              window.dispatchEvent(new Event('patentflow:draft-selected')); setPage('draft')
+            }}>Открыть сформированную заявку</button>
+          </section>}
           {page === 'overview' ? (
             <OverviewScreen
               role={role}
@@ -114,9 +132,9 @@ export default function App() {
               </button>
               <h1 className="subpage-title">{pageTitle(role, page)}</h1>
 
-              {page === 'materials' && <MaterialsUpload materials={materials} processing={preparation.busy} preparation={preparation.context} />}
+              {page === 'materials' && <MaterialsUpload materials={materials} application={automaticApplication} processing={preparation.busy} preparation={preparation.context} onTasks={() => setPage('issues')} />}
               {page === 'issues' && (
-                role === 'chemist' ? <ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} /> : <PatentTasks
+                role === 'chemist' ? <>{patentTasks.draft?.automatic && <PatentTasks workspace={patentTasks} onOpenDraft={() => setPage('materials')} />}<ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} /></> : <PatentTasks
                   workspace={patentTasks}
                   onOpenDraft={(draftId) => { patentTasks.select(draftId); setPage('draft') }}
                 />
@@ -151,6 +169,7 @@ export default function App() {
                   projectId={projectId}
                   matchRunId={preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
                   mode={page}
+                  onOpenTasks={() => setPage('issues')}
                 /> : <article className="panel"><h2>Материалы проекта недоступны</h2><p>{materials.busy ? 'Загрузка проекта…' : materials.message || 'Сначала загрузите материалы проекта.'}</p></article>
               )}
             </section>
@@ -281,8 +300,8 @@ function OverviewScreen({
   )
 }
 
-function MaterialsUpload({ materials, processing, preparation }: {
-  materials: ReturnType<typeof useMaterials>; processing: boolean; preparation: ReturnType<typeof usePreparation>['context']
+function MaterialsUpload({ materials, application, processing, preparation, onTasks }: {
+  materials: ReturnType<typeof useMaterials>; application: AutomaticApplication | null; processing: boolean; preparation: ReturnType<typeof usePreparation>['context']; onTasks: () => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [inspectedId, setInspectedId] = useState<string | null>(null)
@@ -291,6 +310,7 @@ function MaterialsUpload({ materials, processing, preparation }: {
   const selectedIds = new Set(selectedFiles.map((file) => file.id))
   const selectionDisabled = busy || processing || loadError
   const inspected = files.find((file) => file.id === inspectedId)
+  const generating = Boolean(materials.automaticDraftId && application?.id !== materials.automaticDraftId) || Boolean(application && application.status !== 'SUPERSEDED' && !application.document_ready)
 
   return (
     <div className="content-stack">
@@ -331,8 +351,11 @@ function MaterialsUpload({ materials, processing, preparation }: {
           <small>SDF · CSV · XLSX · DOCX · PDF · TXT</small>
         </div>
         {message && <p className="upload-message" role="status" style={{ whiteSpace: 'pre-line' }}>{message}</p>}
+        <button type="button" className="primary-button" disabled={busy || generating || loadError || selectionError || !selectedFiles.length} onClick={() => void materials.generateDocument()}>{busy || generating ? 'Обработка…' : 'Сформировать документ'}</button>
         {loadError && <button type="button" className="secondary-button" disabled={busy} onClick={() => void refresh()}>Повторить подключение</button>}
       </section>
+
+      {materials.projectId && <MaterialDocument projectId={materials.projectId} application={application} requestedId={materials.automaticDraftId} onTasks={onTasks} />}
 
       <section className="panel file-list-panel">
         <h2>Загруженные документы</h2>

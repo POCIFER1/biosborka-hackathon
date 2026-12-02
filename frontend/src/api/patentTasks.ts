@@ -32,6 +32,22 @@ function issueKey(issue: Issue) {
   ])
 }
 export function buildPatentTasks(draft: Draft, report?: ExportReport | null): PatentTask[] {
+  if (draft.automatic) {
+    const issues: Issue[] = [...draft.issues, ...(draft.automatic.issue ? [draft.automatic.issue] : [])]
+    const labels: Record<string, string> = {
+      SOURCE_TRANSLATION_REQUIRED: 'Проверить перевод фрагмента источника',
+      SOURCE_PARSE_REVIEW_REQUIRED: 'Проверить разбор документа',
+      SOURCE_TEXT_UNAVAILABLE: 'Распознать текст исходного документа',
+      RESULT_LINK_REVIEW_REQUIRED: 'Уточнить связь результата с соединением',
+      COMMON_CLAIM_SCOPE_REVIEW_REQUIRED: 'Проверить формулировку притязаний',
+      AUTOMATIC_DRAFT_REVIEW_REQUIRED: 'Проверить сформированную заявку',
+    }
+    return [...new Map(issues.map((issue) => [JSON.stringify(issue), issue])).values()].map((issue, index) => ({
+      id: `document-${index}`, code: issue.code, title: labels[issue.code] ?? titles[issue.code] ?? issue.code,
+      description: typeof issue.remediation === 'string' ? issue.remediation : typeof issue.message === 'string' ? issue.message : 'Сверьте фрагмент заявки с исходными материалами. Документ остаётся доступным для скачивания.',
+      priority: 'high' as const, action: 'draft' as const, details: issue,
+    }))
+  }
   if (draft.status === 'STALE') return [{
     id: 'stale', code: 'STALE_DRAFT', title: 'Обновить устаревший черновик',
     description: 'Проверьте актуальное утверждение формулы и сформируйте новый черновик.',

@@ -501,6 +501,7 @@ progress::-moz-progress-bar {
   min-width: 0;
   gap: 18px;
 }
+.automatic-status { margin-bottom: 20px; }
 .workspace-dialog { width: min(760px, calc(100vw - 32px)); max-height: 85dvh; overflow: auto; padding: 28px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: white; }
 .workspace-dialog::backdrop { background: rgb(15 23 42 / 35%); }
 .content-stack fieldset { min-width: 0; display: grid; gap: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 18px; }

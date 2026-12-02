@@ -19,6 +19,13 @@ export type Run = {
   result: Record<string, unknown> | null
   error: { code: string; message: string; stage: string } | null
 }
+export type AutomaticApplication = {
+  id: string; project_id: string; version: number | null; document_ready: boolean; source_ids: string[]
+  status: 'PROCESSING' | 'NEEDS_REVIEW' | 'FAILED' | 'READY_FOR_REVIEW' | 'SUPERSEDED'
+  issue: { code: string; message: string } | null
+  workflow: { phase: string; intake_id?: string; discovery_id?: string; parse_id?: string; match_id?: string;
+    analysis_id?: string; markush_ids?: string[]; validation_ids?: string[]; render_id?: string }
+}
 
 export type Project = { id: string; name: string; status: string; config: Record<string, unknown>; config_hash: string }
 
@@ -58,6 +65,11 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  automaticStart: (project: string, sourceIds: string[]) => request<AutomaticApplication>(`/projects/${project}/automatic-applications`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source_ids: sourceIds }),
+  }),
+  automatic: (project: string, id: string, signal?: AbortSignal) => request<AutomaticApplication>(`/projects/${project}/automatic-applications/${id}`, { signal }),
+  automaticRetry: (project: string, id: string) => request<AutomaticApplication>(`/projects/${project}/automatic-applications/${id}/retry`, { method: 'POST' }),
   startRun: (projectId: string, sourceIds: string[]) => request<Run>(`/projects/${projectId}/runs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
