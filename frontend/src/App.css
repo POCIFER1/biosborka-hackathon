@@ -575,6 +575,46 @@ progress::-moz-progress-bar {
   min-width: 0;
   gap: 18px;
 }
+.active-application-label { margin: 4px 0 18px; color: var(--muted); font-size: 14px; font-weight: 600; }
+.application-gallery > .section-heading > p { margin: 0; }
+.application-gallery__layout { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 20px; align-items: start; }
+.application-create { display: flex; flex-direction: column; align-items: center; gap: 12px; padding-top: 20px; }
+.application-create > button { display: grid; place-items: center; width: 60px; height: 60px; border: 1px solid var(--line); border-radius: 50%; color: var(--accent); background: white; transition: background-color 150ms ease, border-color 150ms ease; }
+.application-create > button svg { width: 28px; height: 28px; }
+.application-create > button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
+.application-create > button:focus-visible { outline: 3px solid var(--accent-soft); outline-offset: 3px; }
+.application-create > button:disabled { opacity: .5; cursor: wait; }
+.application-create > span { text-align: center; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.application-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 20px; align-items: stretch; }
+.application-card { display: flex; flex-direction: column; min-width: 0; min-height: 330px; padding: 24px; gap: 22px; }
+.application-card--active { border-color: color-mix(in srgb, var(--accent), var(--line) 50%); }
+.application-card__header { display: flex; align-items: center; gap: 12px; }
+.application-card__header h2 { font-size: 20px; margin: 0 0 5px; }
+.application-card__header time { font-size: 12px; color: var(--muted); }
+.application-card__header .stat-icon { flex-shrink: 0; width: 42px; height: 42px; }
+.application-card__name { margin: 0; overflow-wrap: anywhere; }
+.application-card > .primary-button { width: 100%; margin-top: auto; font-size: 14px; padding: 12px; gap: 10px; }
+.application-card > .muted { margin: 0; font-size: 14px; }
+.application-timeline { flex: 1; align-content: start; min-height: 300px; max-height: 480px; overflow-y: auto; padding-right: 4px; font-size: 13px; }
+.application-timeline .history-list { gap: 0; }
+.application-timeline__event { padding: 0 0 20px 16px; border-left: 2px solid var(--line); position: relative; }
+.application-timeline__event::before { content: ''; position: absolute; left: -5px; top: 4px; width: 8px; height: 8px; background: var(--accent); border: 2px solid white; border-radius: 50%; }
+.application-timeline__event .history-card__meta { display: grid; gap: 4px; }
+.application-timeline__event .history-card__meta strong { font-size: 13px; line-height: 1.5; }
+.application-timeline__event .history-card__meta span { font-size: 11px; margin-top: 0; }
+.application-timeline__event p { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.application-timeline .text-button { font-size: 12px; min-height: 34px; padding: 7px 10px; }
+.application-timeline > .text-button { justify-self: start; }
+.subpage .application-timeline details > summary { font-size: 12px; min-height: 38px; padding: 8px 10px; }
+.application-timeline details p { font-size: 12px; overflow-wrap: anywhere; }
+.application-empty { min-height: 300px; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 14px; }
+.application-empty > svg { color: var(--accent); width: 32px; height: 32px; }
+@media (max-width: 600px) {
+  .application-gallery__layout { grid-template-columns: 1fr; }
+  .application-create { flex-direction: row; padding: 0; }
+  .application-create > button { width: 48px; height: 48px; }
+  .application-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .workspace-dialog { width: min(760px, calc(100vw - 32px)); max-height: 85dvh; overflow: auto; padding: 28px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: white; }
 .workspace-dialog::backdrop { background: rgb(15 23 42 / 35%); }
 .content-stack fieldset { min-width: 0; display: grid; gap: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 18px; }

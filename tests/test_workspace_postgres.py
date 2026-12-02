@@ -11,6 +11,29 @@ def setup(tmp_path, monkeypatch, request):
     yield from postgres_setup.__wrapped__(tmp_path, monkeypatch, request)
 
 
+def test_application_catalog_keeps_documents_and_runs_in_separate_projects(setup):
+    client, _, _ = setup
+    first, second = project(client), project(client)
+    source = upload(client, first, 'data.csv', b'id,value\nA,2\n').json()
+    assert client.get(f'/projects/{second}/files').json() == []
+    assert client.get(f'/projects/{second}/drafts').json() == []
+    application = client.post(f'/projects/{first}/automatic-applications', json={'source_ids': [source['id']]}).json()
+    rows = client.get('/projects').json()
+    assert [row['id'] for row in rows] == [first, second]
+    assert rows[0]['automatic_application_id'] == application['id']
+    assert rows[1]['automatic_application_id'] is None
+    assert 'config' not in rows[0] and rows[0]['created_at']
+    assert client.get('/projects', params={'offset': 1, 'limit': 1}).json() == [rows[1]]
+    assert client.get('/projects', params={'offset': -1}).status_code == 422
+    assert client.get('/projects', params={'limit': 101}).status_code == 422
+    assert client.post(f'/projects/{second}/automatic-applications', json={'source_ids': [source['id']]}).status_code >= 400
+    other_source = upload(client, second, 'data.csv', b'id,value\nA,2\n').json()
+    assert other_source['id'] != source['id'] and other_source['version'] == 1
+    assert [row['id'] for row in client.get(f'/projects/{first}/files').json()] == [source['id']]
+    client.headers.pop('Authorization')
+    assert client.get('/projects').status_code == 403
+
+
 def test_archived_documents_keep_pinned_sources_and_can_be_restored(setup):
     client, sessions, storage = setup
     pid = project(client)

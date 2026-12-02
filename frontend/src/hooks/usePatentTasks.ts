@@ -4,7 +4,7 @@ import { exportsApi, canAcceptExport, type ExportReport } from '../api/exports'
 import { buildPatentTasks, type PatentTask } from '../api/patentTasks'
 import type { Role } from '../types/project'
 
-export function usePatentTasks(projectId: string | undefined, active: boolean, role: Role) {
+export function usePatentTasks(projectId: string | undefined, active: boolean, role: Role, publicationKey?: string) {
   const [items, setItems] = useState<DraftSummary[]>([])
   const [draft, setDraft] = useState<Draft | null>(null)
   const [report, setReport] = useState<ExportReport | null>(null)
@@ -12,6 +12,15 @@ export function usePatentTasks(projectId: string | undefined, active: boolean, r
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    const refresh = () => setRevision((value) => value + 1)
+    window.addEventListener('patentflow:draft-selected', refresh)
+    window.addEventListener('patentflow:draft-updated', refresh)
+    return () => {
+      window.removeEventListener('patentflow:draft-selected', refresh)
+      window.removeEventListener('patentflow:draft-updated', refresh)
+    }
+  }, [])
 
   useEffect(() => {
     if (!active || !projectId) return
@@ -69,7 +78,7 @@ export function usePatentTasks(projectId: string | undefined, active: boolean, r
     }
     void load()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [projectId, active, revision])
+  }, [projectId, active, revision, publicationKey])
 
   const passed = !!draft && draft.status !== 'STALE' && canAcceptExport(report, draft.id, draft.version)
   const completed = passed ? report?.acceptance ? 2 : 1 : 0

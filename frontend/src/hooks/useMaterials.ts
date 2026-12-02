@@ -2,19 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { readMaterialSelection, saveMaterialSelection, selectedMaterials } from '../api/materialSelection'
 import { api, type SourceFile } from '../api/client'
 
-const projectKey = 'patentflow.projectId'
 const allowedExtensions = new Set(['sdf', 'csv', 'xlsx', 'docx', 'pdf', 'txt'])
 
-export function useMaterials() {
+export function useMaterials(activeProjectId?: string) {
   const [files, setFiles] = useState<SourceFile[]>([])
   const [excludedNames, setExcludedNames] = useState<string[]>([])
   const [selectionError, setSelectionError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [loadError, setLoadError] = useState(false)
-  const [activeProjectId, setActiveProjectId] = useState<string>()
   const [automaticDraftId, setAutomaticDraftId] = useState<string>()
-  const projectId = useRef<string | null>(null)
+  const projectId = useRef(activeProjectId)
   const locked = useRef(false)
 
   async function refresh() {
@@ -24,8 +22,6 @@ export function useMaterials() {
     setMessage('')
     setLoadError(false)
     try {
-      projectId.current = localStorage.getItem(projectKey)
-      setActiveProjectId(projectId.current ?? undefined)
       if (projectId.current) {
         const sources = await api.files(projectId.current, true)
         setFiles(sources)
@@ -49,15 +45,13 @@ export function useMaterials() {
   useEffect(() => { void refresh() }, [])
 
   async function upload(incoming: File[]) {
-    if (locked.current || loadError || !incoming.length) return
+    if (locked.current || loadError || !incoming.length || !projectId.current) return
     locked.current = true
     setBusy(true)
     setMessage('')
     const messages: string[] = []
     const uploadedNames: string[] = []
     try {
-      // Check persistence before creating a project so uploads can be restored.
-      projectId.current = localStorage.getItem(projectKey)
       for (const file of incoming) {
         const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
         if (!allowedExtensions.has(extension)) {
@@ -65,12 +59,6 @@ export function useMaterials() {
           continue
         }
         try {
-          if (!projectId.current) {
-            const project = await api.createProject()
-            localStorage.setItem(projectKey, project.id)
-            projectId.current = project.id
-            setActiveProjectId(project.id)
-          }
           const source = await api.upload(projectId.current, file)
           setFiles((previous) => {
             const others = previous.filter((item) => item.id !== source.id)

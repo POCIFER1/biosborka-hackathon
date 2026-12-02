@@ -14,7 +14,7 @@ import type { Page, Role } from '../types/project'
 type NavItem = { id: Page; label: string; icon: LucideIcon }
 
 const commonOverview: NavItem = { id: 'overview', label: 'Обзор', icon: House }
-const commonHistory: NavItem = { id: 'history', label: 'История изменений', icon: History }
+const commonHistory: NavItem = { id: 'history', label: 'История заявок', icon: History }
 
 export const navigation: Record<Role, NavItem[]> = {
   chemist: [
@@ -36,6 +36,7 @@ export const navigation: Record<Role, NavItem[]> = {
 }
 
 export function pageTitle(role: Role, page: Page) {
+  if (page === 'materials') return 'Материалы'
   return navigation[role].find((item) => item.id === page)?.label ?? 'Обзор'
 }
 

@@ -152,6 +152,21 @@ test('one application assigns scientific gaps and patent review to separate role
   assert.equal(all.length, draft.issues.length)
 })
 
+test('application catalog is paginated and each workspace uses its own document routes', async () => {
+  const calls = await capture(async () => {
+    await api.applications(100)
+    await api.createProject()
+    await api.files('application-one', true)
+    await api.files('application-two', true)
+    await drafts.list('application-two', 0)
+  })
+  assert.equal(calls[0].path, '/api/projects?offset=100&limit=100')
+  assert.equal(calls[1].method, 'POST')
+  assert.equal(calls[2].path, '/api/projects/application-one/files?include_archived=true')
+  assert.equal(calls[3].path, '/api/projects/application-two/files?include_archived=true')
+  assert.equal(calls[4].path, '/api/projects/application-two/drafts?offset=0&limit=100')
+})
+
 test('export findings preserve scientific ownership while document validation stays with the patent reviewer', () => {
   const draft = { id: 'd', version: 3, status: 'REVIEW_REQUIRED', english_content: [], issues: [] }
   const report = { job_status: 'SUCCEEDED', report: { draft_id: 'd', draft_version: 3, issues: [

@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
@@ -17,7 +18,7 @@ from backend.app.chemical_analysis import enqueue_analysis
 from backend.app.chemical_types import AnalysisSettings
 from backend.app.db import (
     ChemicalAnalysis, DatasetRevision, ExtractedRecord, Issue, Job, MarkushVariant, MatchDecision,
-    Project, SourceFile,
+    Project, SourceFile, AutomaticApplication,
 )
 from backend.app.domain import Problem
 from backend.app.discovery_jobs import enqueue_discovery
@@ -59,6 +60,15 @@ class ProjectOutput(ProjectInput):
 
     id: UUID
     status: str
+    created_at: datetime
+
+
+class ProjectSummary(BaseModel):
+    id: UUID
+    name: str
+    status: str
+    created_at: datetime
+    automatic_application_id: UUID | None
 
 
 class SourceOutput(BaseModel):
@@ -162,6 +172,15 @@ def create_app(
             db.add(project)
             db.flush()
             return project
+
+    @app.get("/projects", response_model=list[ProjectSummary])
+    def list_projects(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
+        latest = select(AutomaticApplication.id).where(AutomaticApplication.project_id == Project.id).order_by(
+            AutomaticApplication.created_at.desc(), AutomaticApplication.id.desc()).limit(1).correlate(Project).scalar_subquery()
+        with sessions() as db:
+            rows = db.execute(select(Project, latest).order_by(Project.created_at, Project.id).offset(offset).limit(limit))
+            return [{"id": row.id, "name": row.name, "status": row.status, "created_at": row.created_at,
+                     "automatic_application_id": automatic_id} for row, automatic_id in rows]
 
     @app.post("/projects/{project_id}/files", status_code=201, response_model=SourceOutput)
     def upload(project_id: UUID, file: Annotated[UploadFile, File()], response: Response):

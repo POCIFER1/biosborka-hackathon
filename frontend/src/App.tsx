@@ -21,7 +21,8 @@ import type { Page, Role } from './types/project'
 import ExtractedRecords from './components/ExtractedRecords'
 import PatentTasks from './components/PatentTasks'
 import { usePatentTasks } from './hooks/usePatentTasks'
-import ProjectHistory from './components/ProjectHistory'
+import ApplicationGallery from './components/ApplicationGallery'
+import { useApplications } from './hooks/useApplications'
 import DraftWorkspace from './components/DraftWorkspace'
 import MarkushWorkspace from './components/MarkushWorkspace'
 import DraftFormulaPriorities from './components/DraftFormulaPriorities'
@@ -46,16 +47,38 @@ function formatSize(bytes: number) {
 }
 
 export default function App() {
+  const catalog = useApplications()
   const [role, setRole] = useState<Role>('chemist')
   const [page, setPage] = useState<Page>('overview')
-  const materials = useMaterials()
+  const [opened, setOpened] = useState(false)
+  function navigate(next: Page) { setPage(next); setOpened(false); window.scrollTo({ top: 0 }) }
+  function openApplication(id: string, target: Page) {
+    catalog.activate(id); setPage(target); setOpened(true); window.scrollTo({ top: 0 })
+  }
+  async function createApplication() {
+    const id = await catalog.create()
+    if (id) { setPage('materials'); setOpened(true); window.scrollTo({ top: 0 }) }
+  }
+  return <ProjectWorkspace key={catalog.activeId ?? 'empty'} catalog={catalog} role={role} page={page}
+    opened={opened} onNavigate={navigate} onRoleChange={(next) => { setRole(next); navigate('overview') }}
+    onOpenApplication={openApplication} onCreateApplication={() => void createApplication()} />
+}
+
+function ProjectWorkspace({ catalog, role, page, opened, onNavigate: setPage, onRoleChange, onOpenApplication, onCreateApplication }: {
+  catalog: ReturnType<typeof useApplications>; role: Role; page: Page; opened: boolean
+  onNavigate: (page: Page) => void; onRoleChange: (role: Role) => void
+  onOpenApplication: (id: string, target: Page) => void; onCreateApplication: () => void
+}) {
+  const projectId = catalog.activeId
+  const materials = useMaterials(projectId)
   const { selectedFiles } = materials
-  const projectId = materials.projectId
   const [tool, setTool] = useState<'profile' | 'notifications' | null>(null)
-  const preparation = usePreparation()
+  const preparation = usePreparation(projectId)
   const { syncAutomatic } = preparation
   const preparationCurrent = preparationMatchesFiles(preparation.context, selectedFiles)
-  const automatic = useAutomaticApplication(projectId, materials.automaticDraftId)
+  const automatic = useAutomaticApplication(projectId, materials.automaticDraftId
+    ?? (projectId ? localStorage.getItem(`patentflow.automatic.${projectId}`) : null)
+    ?? catalog.items.find((item) => item.id === projectId)?.automatic_application_id ?? undefined)
   const automaticApplication = automatic.application
   useEffect(() => {
     if (automaticApplication && selectedFiles.length === automaticApplication.source_ids.length && selectedFiles.every((file) => automaticApplication.source_ids.includes(file.id))) {
@@ -64,19 +87,20 @@ export default function App() {
   }, [automaticApplication, selectedFiles, syncAutomatic])
 
   const content = roleContent[role]
-  const tasks = useExpertTasks(preparation.context, preparationCurrent || preparation.busy ? preparation.status : 'idle')
-  const patentTasks = usePatentTasks(projectId, page === 'issues' || page === 'overview', role)
+  const tasks = useExpertTasks(preparation.context, preparationCurrent || preparation.busy ? preparation.status : 'idle', projectId)
+  const patentTasks = usePatentTasks(projectId, Boolean(projectId), role, automaticApplication?.document_ready
+    ? `${automaticApplication.id}:${automaticApplication.version}` : undefined)
   const openIssues = patentTasks.tasks.length + (role === 'chemist' ? tasks.count : tasks.patentDiagnostics.length)
   const progress = role === 'chemist' ? tasks.progress : patentTasks.progress
 
   function switchRole(next: Role) {
-    setRole(next)
-    setPage('overview')
+    onRoleChange(next)
   }
 
   function openPrimaryAction() {
     if (role === 'chemist') {
-      setPage('materials')
+      if (projectId) setPage('materials')
+      else onCreateApplication()
       return
     }
     setPage('issues')
@@ -104,6 +128,8 @@ export default function App() {
         <Sidebar role={role} page={page} count={openIssues} onNavigate={setPage} />
 
         <main className="main-content">
+          {catalog.error && page === 'overview' && <p role="alert">{catalog.error}</p>}
+          {catalog.creating && <p role="status">Создаём новую заявку…</p>}
           {automatic.message && <p role="alert">{automatic.message} <button type="button" className="text-button" onClick={automatic.refresh}>Обновить автоматическую заявку</button></p>}
           {page === 'overview' ? (
             <OverviewScreen
@@ -128,22 +154,22 @@ export default function App() {
               </button>
               <h1 className="subpage-title">{pageTitle(role, page)}</h1>
 
-              {page === 'materials' && <MaterialsUpload materials={materials} application={automaticApplication} processing={preparation.busy} preparation={preparation.context} onTasks={() => setPage('issues')} />}
+              {page !== 'history' && projectId && (!['draft', 'editor', 'claims'].includes(page) || opened) && <p className="active-application-label">{catalog.items.findIndex((item) => item.id === projectId) >= 0
+                ? `Заявка №${catalog.items.findIndex((item) => item.id === projectId) + 1}` : 'Текущая заявка'}</p>}
+
+              {page === 'materials' && (projectId ? <MaterialsUpload materials={materials} application={automaticApplication} processing={preparation.busy} preparation={preparation.context} onTasks={() => setPage('issues')} />
+                : <ApplicationGallery catalog={catalog} onCreate={onCreateApplication} onOpen={(id) => onOpenApplication(id, 'materials')} />)}
               {page === 'issues' && <div className="content-stack">
                 <PatentTasks workspace={patentTasks} onOpenDraft={(draftId) => {
                   if (role === 'chemist') setPage('materials')
-                  else { patentTasks.select(draftId); setPage('draft') }
+                  else { patentTasks.select(draftId); if (projectId) onOpenApplication(projectId, 'draft') }
                 }} />
                 {role === 'chemist'
                   ? <ExpertTasks tasks={tasks} preparation={preparation} preparationCurrent={preparationCurrent} />
                   : !!tasks.patentDiagnostics.length && <DiagnosticTasks items={tasks.patentDiagnostics} />}
               </div>}
-              {page === 'history' && (projectId ? <ProjectHistory
-                key={projectId}
-                projectId={projectId}
-                matchRunId={preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
-                discoveryRunId={preparation.context?.discoveryRunId}
-              /> : <p className="muted">Загрузите материалы проекта, чтобы открыть его историю.</p>)}
+              {page === 'history' && <ApplicationGallery catalog={catalog} history onCreate={onCreateApplication}
+                onOpen={(id) => onOpenApplication(id, 'draft')} />}
               {page === 'markush' && (
                 <div className="content-stack">
                   {projectId && <DraftFormulaPriorities key={projectId} projectId={projectId} onOpenDraft={() => setPage('editor')} />}
@@ -163,13 +189,16 @@ export default function App() {
                 </div>
               )}
               {(page === 'draft' || page === 'editor' || page === 'claims') && (
-                projectId ? <DraftWorkspace
+                !opened || !projectId ? <ApplicationGallery catalog={catalog} onCreate={onCreateApplication}
+                  onOpen={(id) => onOpenApplication(id, page)} /> : <div className="content-stack">
+                <button type="button" className="back-link" onClick={() => setPage(page)}>← К выбору заявки</button>
+                <DraftWorkspace
                   key={projectId}
                   projectId={projectId}
                   matchRunId={preparation.status === 'ready' && preparationCurrent && preparation.context?.phase === 'match' ? preparation.context.runId : undefined}
                   mode={page}
                   onOpenTasks={() => setPage('issues')}
-                /> : <article className="panel"><h2>Материалы проекта недоступны</h2><p>{materials.busy ? 'Загрузка проекта…' : materials.message || 'Сначала загрузите материалы проекта.'}</p></article>
+                /></div>
               )}
             </section>
           )}

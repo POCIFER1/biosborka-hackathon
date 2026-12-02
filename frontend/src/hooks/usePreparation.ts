@@ -5,26 +5,29 @@ import {
   type Preparation, type PreparationResult,
 } from '../api/preparation'
 
-const storageKey = 'patentflow.preparation'
 const phases = ['intake', 'discovery', 'parse', 'match'] as const
 
-function savedPreparation(): Preparation | null {
-  const value = localStorage.getItem(storageKey)
+function savedPreparation(projectId?: string): Preparation | null {
+  if (!projectId) return null
+  const scopedKey = `patentflow.preparation.${projectId}`
+  const value = localStorage.getItem(scopedKey) ?? localStorage.getItem('patentflow.preparation')
   if (!value) return null
   const saved = JSON.parse(value)
+  if (saved.projectId !== projectId) return null
   if (
-    saved.projectId !== localStorage.getItem('patentflow.projectId') ||
     typeof saved.runId !== 'string' ||
     !phases.includes(saved.phase) ||
     typeof saved.needsReview !== 'boolean'
   ) throw new Error('Не удалось восстановить запуск. Запустите подготовку заново.')
+  localStorage.setItem(scopedKey, value)
   return saved
 }
 
-export function usePreparation() {
+export function usePreparation(activeProjectId?: string) {
+  const storageKey = `patentflow.preparation.${activeProjectId}`
   const [restored] = useState(() => {
     try {
-      return { session: savedPreparation(), error: '' }
+      return { session: savedPreparation(activeProjectId), error: '' }
     } catch (error) {
       return { session: null, error: error instanceof Error ? error.message : 'Не удалось восстановить запуск.' }
     }
@@ -84,7 +87,7 @@ export function usePreparation() {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [session, retry])
+  }, [session, retry, storageKey])
 
   async function start(files: SourceFile[]) {
     if (starting.current || status === 'running' || !files.length) return
@@ -92,7 +95,7 @@ export function usePreparation() {
     setStartingRun(true)
     setMessage('Запуск проверки оригиналов…')
     try {
-      const projectId = localStorage.getItem('patentflow.projectId')
+      const projectId = activeProjectId
       if (!projectId) throw new Error('Сначала загрузите материалы проекта.')
       if (files.some((file) => file.project_id !== projectId)) {
         throw new Error('Обновите список материалов проекта.')
@@ -128,7 +131,7 @@ export function usePreparation() {
     setStatus(phase === 'match' ? 'ready' : application.status === 'NEEDS_REVIEW' ? 'needs_review' : application.status === 'FAILED' ? 'failed' : 'running')
     setCompleted(phase === 'match' ? 4 : phases.indexOf(phase))
     setMessage(phase === 'match' ? 'Материалы подготовлены автоматически.' : application.issue?.message ?? `${phaseLabels[phase]}…`)
-  }, [])
+  }, [storageKey])
 
   return {
     status, message, completed, context, syncAutomatic,

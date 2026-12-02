@@ -14,9 +14,10 @@ export function draftEvent(draft: DraftSummary, edit?: Draft['edit']): HistoryEv
   return {
     id: `draft:${draft.id}:${draft.version}`,
     title: `Черновик заявки · версия ${draft.version}`,
-    author: edit?.editor_id ?? '—',
+    author: edit?.editor_id ?? 'Система',
     date: draft.created_at,
-    description: edit ? `${edit.rationale} · Блоки: ${edit.changed_block_ids.join(', ')}` : draft.status,
+    description: edit ? `${edit.rationale} · Блоки: ${edit.changed_block_ids.join(', ')}`
+      : draft.status === 'STALE' ? 'Исходные данные изменились. Требуется обновление.' : 'Версия сформирована и доступна для экспертной проверки.',
   }
 }
 export function mergeEvents(previous: HistoryEvent[], incoming: HistoryEvent[]): HistoryEvent[] {

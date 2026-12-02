@@ -71,6 +71,7 @@ export function useDrafts(projectId: string, preferredId?: string) {
           persist(draftId)
           setSelected(draftId)
           setGeneration(undefined)
+          window.dispatchEvent(new Event('patentflow:draft-updated'))
           return
         }
         const all: DraftSummary[] = []
@@ -161,11 +162,13 @@ export function useDrafts(projectId: string, preferredId?: string) {
       setGeneration(undefined)
       setGenerationStatus('')
       setPlan(null)
+      window.dispatchEvent(new Event('patentflow:draft-selected'))
     },
     refresh: () => { setDraft(null); setRevision((value) => value + 1) },
     updated: (next: Draft) => {
       setDraft(next)
       setItems((previous) => previous.map((item) => item.id === next.id ? next : item))
+      window.dispatchEvent(new Event('patentflow:draft-updated'))
     },
   }
 }

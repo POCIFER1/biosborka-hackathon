@@ -30,6 +30,7 @@ export type AutomaticApplication = {
 }
 
 export type Project = { id: string; name: string; status: string; config: Record<string, unknown>; config_hash: string }
+export type ApplicationSummary = { id: string; name: string; status: string; created_at: string; automatic_application_id: string | null }
 
 export class ApiError extends Error {
   status: number
@@ -67,6 +68,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  applications: (offset = 0, signal?: AbortSignal) => request<ApplicationSummary[]>(`/projects?offset=${offset}&limit=100`, { signal }),
   automaticStart: (project: string, sourceIds: string[]) => request<AutomaticApplication>(`/projects/${project}/automatic-applications`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source_ids: sourceIds }),
   }),

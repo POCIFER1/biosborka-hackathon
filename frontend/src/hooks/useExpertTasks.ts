@@ -3,7 +3,7 @@ import { reviews, type DiscoveryState, type ReviewCase, type Diagnostic } from '
 import type { Preparation } from '../api/preparation'
 import { taskRole } from '../api/taskRoles'
 
-export function useExpertTasks(context: Preparation | null, preparationStatus: string) {
+export function useExpertTasks(context: Preparation | null, preparationStatus: string, activeProjectId?: string) {
   const [discovery, setDiscovery] = useState<DiscoveryState | null>(null)
   const [cases, setCases] = useState<ReviewCase[]>([])
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([])
@@ -21,7 +21,7 @@ export function useExpertTasks(context: Preparation | null, preparationStatus: s
       setCases([])
       setDiagnostics([])
       try {
-        const projectId = context?.projectId ?? localStorage.getItem('patentflow.projectId')
+        const projectId = activeProjectId
         if (!projectId) return
         const diagnosticRows = await reviews.diagnostics(projectId, controller.signal)
         if (controller.signal.aborted) return
@@ -54,7 +54,7 @@ export function useExpertTasks(context: Preparation | null, preparationStatus: s
     }
     void load()
     return () => controller.abort()
-  }, [context, preparationStatus, revision])
+  }, [context, preparationStatus, activeProjectId, revision])
 
   const questions = discovery?.questions.filter((question) =>
     !discovery.answers[question.id] && question.status !== 'DEFERRED_TO_MATCH_REVIEW') ?? []
