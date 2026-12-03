@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
@@ -17,7 +18,7 @@ from backend.app.chemical_analysis import enqueue_analysis
 from backend.app.chemical_types import AnalysisSettings
 from backend.app.db import (
     ChemicalAnalysis, DatasetRevision, ExtractedRecord, Issue, Job, MarkushVariant, MatchDecision,
-    Project, SourceFile,
+    Project, SourceFile, AutomaticApplication,
 )
 from backend.app.domain import Problem
 from backend.app.discovery_jobs import enqueue_discovery
@@ -25,7 +26,7 @@ from backend.app.discovery_review_types import DiscoveryReviewInput
 from backend.app import discovery_reviews
 from backend.app.intake import Intake, require_project
 from backend.app.knowledge import enqueue_context, published_context
-from backend.app.knowledge_types import ContextBundle, ContextRequest
+from backend.app.knowledge_types import ContextBundle, ContextRequest, CorpusInput
 from backend.app.markush import STAGE as MARKUSH_STAGE
 from backend.app.markush import enqueue_markush
 from backend.app.markush_review import ReviewInput, ReviewOutput, review_state, save_review
@@ -44,6 +45,9 @@ from backend.app.patent_exports import (
 )
 from backend.app.patent_types import DraftEdit, DraftRequest
 from backend.app.storage import LocalStorage
+from backend.app.workspace import (
+    WorkspaceUpdate, archive_source, archived_ids, project_output, update_workspace,
+)
 
 
 class ProjectInput(BaseModel):
@@ -56,6 +60,15 @@ class ProjectOutput(ProjectInput):
 
     id: UUID
     status: str
+    created_at: datetime
+
+
+class ProjectSummary(BaseModel):
+    id: UUID
+    name: str
+    status: str
+    created_at: datetime
+    automatic_application_id: UUID | None
 
 
 class SourceOutput(BaseModel):
@@ -69,6 +82,7 @@ class SourceOutput(BaseModel):
     sha256: str
     media_type: str
     parse_status: str
+    archived: bool = False
 
 
 class RunInput(BaseModel):
@@ -159,6 +173,15 @@ def create_app(
             db.flush()
             return project
 
+    @app.get("/projects", response_model=list[ProjectSummary])
+    def list_projects(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
+        latest = select(AutomaticApplication.id).where(AutomaticApplication.project_id == Project.id).order_by(
+            AutomaticApplication.created_at.desc(), AutomaticApplication.id.desc()).limit(1).correlate(Project).scalar_subquery()
+        with sessions() as db:
+            rows = db.execute(select(Project, latest).order_by(Project.created_at, Project.id).offset(offset).limit(limit))
+            return [{"id": row.id, "name": row.name, "status": row.status, "created_at": row.created_at,
+                     "automatic_application_id": automatic_id} for row, automatic_id in rows]
+
     @app.post("/projects/{project_id}/files", status_code=201, response_model=SourceOutput)
     def upload(project_id: UUID, file: Annotated[UploadFile, File()], response: Response):
         source, created = intake.register(project_id, file.filename or "", file.file)
@@ -166,13 +189,66 @@ def create_app(
             response.status_code = 200
         return source
 
+    @app.get("/projects/{project_id}")
+    def project_details(project_id: UUID):
+        with sessions() as db:
+            return project_output(require_project(db, project_id))
+
+    @app.patch("/projects/{project_id}")
+    def project_settings(project_id: UUID, body: WorkspaceUpdate):
+        with sessions.begin() as db:
+            return update_workspace(db, project_id, body)
+
+    @app.delete("/projects/{project_id}/files/{source_id}", response_model=SourceOutput)
+    def remove_file(project_id: UUID, source_id: UUID):
+        with sessions.begin() as db:
+            source = archive_source(db, project_id, source_id, True)
+            return SourceOutput.model_validate(source).model_copy(update={"archived": True})
+
+    @app.post("/projects/{project_id}/files/{source_id}/restore", response_model=SourceOutput)
+    def restore_file(project_id: UUID, source_id: UUID):
+        with sessions.begin() as db:
+            return archive_source(db, project_id, source_id, False)
+
     @app.get("/projects/{project_id}/files", response_model=list[SourceOutput])
-    def files(project_id: UUID):
+    def files(project_id: UUID, include_archived: bool = False):
+        with sessions() as db:
+            hidden = archived_ids(require_project(db, project_id).config)
+            rows = db.scalars(select(SourceFile).filter_by(
+                project_id=project_id
+            ).order_by(SourceFile.original_name, SourceFile.version))
+            return [SourceOutput.model_validate(row).model_copy(update={"archived": str(row.id) in hidden})
+                    for row in rows if include_archived or str(row.id) not in hidden]
+
+    @app.get("/projects/{project_id}/runs", response_model=list[RunOutput])
+    def project_runs(project_id: UUID, stage: str | None = None,
+                     offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
         with sessions() as db:
             require_project(db, project_id)
-            return list(db.scalars(select(SourceFile).filter_by(
-                project_id=project_id
-            ).order_by(SourceFile.original_name, SourceFile.version)))
+            query = select(Job).filter_by(project_id=project_id)
+            if stage:
+                query = query.filter_by(stage=stage)
+            return list(db.scalars(query.order_by(Job.created_at.desc(), Job.id).offset(offset).limit(limit)))
+
+    @app.get("/projects/{project_id}/knowledge-corpora")
+    def knowledge_corpora(project_id: UUID):
+        from backend.app.db import KnowledgeCorpus
+        from backend.app.knowledge_corpus import corpus_version
+        with sessions() as db:
+            require_project(db, project_id)
+            rows = db.scalars(select(KnowledgeCorpus).where(
+                (KnowledgeCorpus.project_id == project_id) | KnowledgeCorpus.project_id.is_(None),
+            ).order_by(KnowledgeCorpus.name, KnowledgeCorpus.version))
+            return [corpus_version(row) for row in rows]
+
+    @app.post("/projects/{project_id}/knowledge-corpora", status_code=201)
+    def add_knowledge_corpus(project_id: UUID, body: CorpusInput):
+        from backend.app.knowledge_corpus import import_corpus
+        if body.project_id != project_id:
+            raise Problem("CORPUS_PROJECT_MISMATCH", "Import into the selected project", 422)
+        with sessions.begin() as db:
+            require_project(db, project_id, lock=True)
+            return import_corpus(db, body)
 
     @app.post("/projects/{project_id}/runs", status_code=202, response_model=RunOutput)
     def enqueue(project_id: UUID, body: RunInput, response: Response):
@@ -188,6 +264,45 @@ def create_app(
             if job is None:
                 raise Problem("RUN_NOT_FOUND", "Run does not exist", 404)
             return job
+
+    @app.post("/projects/{project_id}/automatic-applications", status_code=202)
+    def automatic_application(project_id: UUID, body: RunInput):
+        from backend.app.automatic_applications import start_application
+        return start_application(sessions, storage, project_id, body.source_ids,
+                                 extractor_version=extractor_version)
+
+    @app.get("/projects/{project_id}/automatic-applications/{application_id}")
+    def automatic_application_state(project_id: UUID, application_id: UUID):
+        from backend.app.automatic_applications import application_row, application_output
+        with sessions() as db:
+            return application_output(db, application_row(db, project_id, application_id))
+
+    @app.post("/projects/{project_id}/automatic-applications/{application_id}/retry")
+    def retry_automatic_application(project_id: UUID, application_id: UUID):
+        from backend.app.automatic_applications import application_row, application_output, begin_document_version
+        with sessions.begin() as db:
+            require_project(db, project_id, lock=True)
+            item = application_row(db, project_id, application_id)
+            if item.status not in {"FAILED", "NEEDS_REVIEW"}:
+                raise Problem("AUTOMATIC_RETRY_UNAVAILABLE", "This draft is not awaiting retry", 409)
+            begin_document_version(db, item)
+            item.workflow = {key: value for key, value in item.workflow.items() if key != 'fallback_render_id'}
+            phase = item.workflow["phase"]
+            if phase == "render":
+                from backend.app.automatic_draft import enqueue_automatic_render
+                state = {key: value for key, value in item.workflow.items() if key != "render_id"}
+                state["phase"] = "validation"
+                job = enqueue_automatic_render(db, item, state, llm_version=extractor_version)
+                item.workflow = {**item.workflow, "render_id": str(job.id)}
+            job_ids = item.workflow.get(f"{phase}_ids", [])
+            if item.workflow.get(f"{phase}_id"):
+                job_ids = [item.workflow[f"{phase}_id"]]
+            for job_id in job_ids:
+                job = db.get(Job, UUID(job_id), with_for_update=True)
+                if job.status == "FAILED":
+                    job.status, job.attempts, job.error, job.lease_until = "QUEUED", 0, None, None
+            item.status, item.issue = "PROCESSING", None
+            return application_output(db, item)
 
     @app.post("/runs/{run_id}/parse", status_code=202, response_model=RunOutput)
     def parse(run_id: UUID, response: Response, body: ParseSettings | None = None):
@@ -479,6 +594,24 @@ def create_app(
     def draft(project_id: UUID, draft_id: UUID, version: int | None = Query(None, ge=1)):
         with sessions() as db:
             return get_draft(db, project_id, draft_id, version)
+
+    @app.get(drafts_path + "/{draft_id}/preview-document", response_class=Response)
+    def automatic_preview_document(project_id: UUID, draft_id: UUID, version: int = Query(ge=1)):
+        from backend.app.automatic_applications import application_row, get_automatic_draft
+        from backend.app.patent_docx import assemble_docx
+        from backend.app.patent_english import stored_transform
+        with sessions() as db:
+            item = application_row(db, project_id, draft_id)
+            payload = get_automatic_draft(db, item, version)
+        if payload.get('material_document'):
+            from backend.app.material_document import assemble_available
+            content = assemble_available(payload)
+        else:
+            content = assemble_docx(payload, "en", text_transform=stored_transform(payload))
+        return Response(content, media_type=DOCX_MEDIA_TYPE, headers={
+            "Content-Disposition": f'attachment; filename="automatic-draft-{draft_id}-v{version}.docx"',
+            "Cache-Control": "no-store",
+        })
 
     @app.patch(drafts_path + "/{draft_id}", status_code=201)
     def revise_draft(project_id: UUID, draft_id: UUID, body: DraftEdit):

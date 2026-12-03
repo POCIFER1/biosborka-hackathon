@@ -130,12 +130,13 @@ def freshness_issues(db: Session, run: Job, revision: DatasetRevision) -> list[d
 
 
 def review_state(db: Session, project_id: UUID, run_id: UUID) -> dict:
+    from backend.app.markush_risk import prioritize_validation
     run = generation_run(db, project_id, run_id)
     report = report_for(db, run)
     history = [ReviewOutput.model_validate(row) for row in db.scalars(review_history(run))]
     issues = freshness_issues(db, run, input_revision(db, run))
     current = history[0] if history else None
-    return {
+    return prioritize_validation({
         **report.result, "project_id": project_id, "validation_id": report.id,
         "issues": [*report.result["issues"], *issues],
         "status": "STALE" if issues else report.result["status"],
@@ -144,7 +145,7 @@ def review_state(db: Session, project_id: UUID, run_id: UUID) -> dict:
             current.id if current and current.decision == "APPROVE" and not issues else None
         ),
         "reviews": history,
-    }
+    })
 
 
 def variant_for(db: Session, project_id: UUID, variant_id: UUID) -> MarkushVariant:
@@ -191,34 +192,38 @@ def save_review(
     if body.decision == "APPROVE" and not checked["passed"]:
         raise Problem("MARKUSH_APPROVAL_BLOCKED", "Resolve critical validation issues before approval",
                       409, stage=STAGE)
+    if (variant.id in body.additional_variant_ids
+            or len(set(body.additional_variant_ids)) != len(body.additional_variant_ids)):
+        raise Problem("INVALID_FORMULA_SET", "Select distinct formulas for review", 422, stage=STAGE)
+    additional = [variant_for(db, project_id, key) for key in body.additional_variant_ids]
+    if any(item.run_id != run.id for item in additional):
+        raise Problem("FORMULA_SET_RUN_MISMATCH", "Select formulas from the same family", 422,
+                      stage=STAGE)
     selected_ids = {variant.id, *body.additional_variant_ids}
-    if set(body.formula_criteria) - selected_ids or (
-            body.formula_criteria and body.decision != "APPROVE"):
-        raise Problem("INVALID_CRITERIA_SCOPE", "Findings must refer to selected approved formulas",
+    if set(body.formula_criteria) - selected_ids:
+        raise Problem("INVALID_CRITERIA_SCOPE", "Findings must refer to selected formulas",
                       422, stage=STAGE)
     for key, review in body.formula_criteria.items():
         for finding in review.findings:
             if set(map(str, finding.evidence_ids)) - report.result["evidence"].keys():
                 raise Problem("INVALID_CRITERIA_EVIDENCE", "Use evidence in the pinned revision",
                               422, stage=STAGE)
-        if "CLAIMS" in body.formula_uses.get(key, ["DESCRIPTION", "CLAIMS"]) \
-                and not review.supports_claims():
+        if (body.decision == "APPROVE"
+                and "CLAIMS" in body.formula_uses.get(key, ["DESCRIPTION", "CLAIMS"])
+                and not review.supports_claims()):
             raise Problem("CLAIM_SUPPORT_UNRESOLVED", "Resolve support or permit Description only",
                           409, stage=STAGE)
+    if body.decision != "APPROVE" and (body.formula_uses or body.formula_rationales):
+        raise Problem("INVALID_FORMULA_SET", "Permissions require formula approval", 422, stage=STAGE)
     members = None
-    if body.additional_variant_ids or body.formula_uses or body.formula_rationales:
-        if (body.decision != "APPROVE" or variant.id in body.additional_variant_ids
-                or len(set(body.additional_variant_ids)) != len(body.additional_variant_ids)):
-            raise Problem("INVALID_FORMULA_SET", "Select distinct formulas for approval", 422, stage=STAGE)
-        selected = [variant, *(variant_for(db, project_id, key)
-                               for key in body.additional_variant_ids)]
+    if body.decision == "APPROVE" and (
+            body.additional_variant_ids or body.formula_uses or body.formula_rationales):
+        selected = [variant, *additional]
         selected_ids = {item.id for item in selected}
         if (set(body.formula_uses) - selected_ids or set(body.formula_rationales) - selected_ids):
             raise Problem("INVALID_FORMULA_SET", "Permissions must refer to selected formulas", 422, stage=STAGE)
         members = []
         for item in selected:
-            if item.run_id != run.id:
-                raise Problem("FORMULA_SET_RUN_MISMATCH", "Select formulas from the same family", 422, stage=STAGE)
             validated = variant_report(report, item, revision)
             if not validated["passed"]:
                 raise Problem("MARKUSH_APPROVAL_BLOCKED", "Resolve formula validation issues", 409, stage=STAGE)

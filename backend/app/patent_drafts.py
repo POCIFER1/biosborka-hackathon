@@ -3,7 +3,7 @@ from copy import deepcopy
 from time import monotonic
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, union_all
 from sqlalchemy.orm import Session, load_only
 
 from backend.app.db import DatasetRevision, ExtractedRecord, Job, PatentDraft
@@ -52,6 +52,11 @@ def context_hashes(contexts: dict[str, ContextBundle]) -> dict[str, str]:
 
 def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
                   *, llm_version: str | None = None) -> Job:
+    from backend.app.patent_english import VERSION as ENGLISH_VERSION, require_english
+    if settings.language != "en":
+        raise problem("ENGLISH_DOCUMENT_REQUIRED", "Patent documents must be generated in English.", 422)
+    if settings.title:
+        require_english(settings.title)
     resolved = require_approved_markush(db, project_id, settings.approval_id)
     require_formula_depiction(resolved.model)
     for member in resolved.members:
@@ -65,7 +70,8 @@ def enqueue_draft(db: Session, project_id: UUID, settings: DraftRequest,
         ),
         "template_version": TEMPLATE_VERSION,
         "generation_version": "formula-sets-checkpoints-v1",
-        "llm_version": llm_version if settings.suggest_prose else None,
+        "llm_version": llm_version,
+        "english_rendering_version": ENGLISH_VERSION,
         "prompt_version": PROMPT_VERSION if settings.suggest_prose else None,
         "context_hashes": context_hashes(contexts_for(db, project_id, settings)),
     }
@@ -130,29 +136,52 @@ def draft_output(row: PatentDraft, status: dict) -> dict:
 
 
 def list_drafts(db: Session, project_id: UUID, limit: int, offset: int) -> list[dict]:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import automatic_summary, has_published_document
     require_project(db, project_id, lock=True)
     latest = select(PatentDraft.id, func.max(PatentDraft.version).label("version")).where(
         PatentDraft.project_id == project_id,
     ).group_by(PatentDraft.id).subquery()
-    rows = list(db.scalars(select(PatentDraft).join(
+    manual = select(PatentDraft.id.label("id"), PatentDraft.created_at.label("created_at"), literal(False).label("automatic")).join(
         latest, (latest.c.id == PatentDraft.id) & (latest.c.version == PatentDraft.version),
-    ).options(load_only(PatentDraft.project_id, PatentDraft.approval_id,
-                        PatentDraft.dataset_revision_id, PatentDraft.created_at)).order_by(
-        PatentDraft.created_at.desc(), PatentDraft.id,
-    ).limit(limit).offset(offset)))
-    statuses = {}
-    for row in rows:
-        if row.approval_id not in statuses:
-            statuses[row.approval_id] = draft_status(db, row)
-    return [draft_output(row, statuses[row.approval_id]) for row in rows]
+    )
+    automatic = select(AutomaticApplication.id.label("id"), AutomaticApplication.created_at.label("created_at"), literal(True).label("automatic")).where(AutomaticApplication.project_id == project_id, has_published_document())
+    combined = union_all(manual, automatic).subquery()
+    selected = db.execute(select(combined).order_by(combined.c.created_at.desc(), combined.c.id).limit(limit).offset(offset))
+    result, statuses = [], {}
+    for key, _, auto in selected:
+        if auto:
+            result.append(automatic_summary(db, db.get(AutomaticApplication, key))[0])
+        else:
+            row = db.scalar(select(PatentDraft).filter_by(project_id=project_id, id=key)
+                .options(load_only(PatentDraft.project_id, PatentDraft.approval_id,
+                                   PatentDraft.dataset_revision_id, PatentDraft.created_at))
+                .order_by(PatentDraft.version.desc()).limit(1))
+            if row.approval_id not in statuses:
+                statuses[row.approval_id] = draft_status(db, row)
+            result.append(draft_output(row, statuses[row.approval_id]))
+    return result
 
 
 def get_draft(db: Session, project_id: UUID, draft_id: UUID, version: int | None) -> dict:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import get_automatic_draft
+    automatic = db.get(AutomaticApplication, draft_id)
+    if automatic and automatic.project_id == project_id:
+        return get_automatic_draft(db, automatic, version)
+    from backend.app.markush_risk import draft_formula_priorities
     row = draft_row(db, project_id, draft_id, version)
-    return {**row.payload, **draft_output(row, draft_status(db, row))}
+    status = draft_status(db, row)
+    return {**row.payload, **draft_output(row, status),
+            "formula_priorities": draft_formula_priorities(db, row, status)}
 
 
 def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -> dict:
+    from backend.app.db import AutomaticApplication
+    from backend.app.automatic_applications import edit_automatic_draft
+    automatic = db.get(AutomaticApplication, draft_id)
+    if automatic and automatic.project_id == project_id:
+        return edit_automatic_draft(db, automatic, edit)
     require_project(db, project_id, lock=True)
     current = draft_row(db, project_id, draft_id, None)
     require_approved_markush(db, project_id, current.approval_id)
@@ -168,7 +197,12 @@ def edit_draft(db: Session, project_id: UUID, draft_id: UUID, edit: DraftEdit) -
         if (len(set(replacement.fact_ids)) != len(replacement.fact_ids)
                 or not set(replacement.fact_ids) <= set(block["allowed_fact_ids"])):
             raise problem("DRAFT_INVALID_FACT_REFS", "Use the allowed facts for this block", 422)
+        from backend.app.patent_english import require_english
+        require_english(replacement.text)
         block.update(replacement.model_dump(), review_status="REVIEW_REQUIRED")
+    from backend.app.patent_english import update_english_block
+    for key in edit.blocks:
+        update_english_block(payload, editable[key])
     payload["edit"] = {"based_on_version": current.version, "editor_id": edit.editor_id,
                        "rationale": edit.rationale, "changed_block_ids": sorted(edit.blocks)}
     row = PatentDraft(id=current.id, version=current.version + 1, project_id=project_id,
@@ -198,6 +232,8 @@ def regenerate_block(db, project_id, draft_id, block_id, request):
         for index, item in enumerate(section["blocks"]):
             if item["id"] == block_id:
                 section["blocks"][index] = deepcopy(saved.payload)
+                from backend.app.patent_english import update_english_block
+                update_english_block(payload, section["blocks"][index])
                 found = True
     if not found:
         raise problem("DRAFT_BLOCK_NOT_FOUND", "Select a block from the current plan", 404)
@@ -261,6 +297,40 @@ class DraftWorker(Worker):
             payload = build_draft(approved.model, ids, str(approval.id), manifest, checked["coverage"],
                                   validation["evidence"], synthesis, settings, contexts, checkpoint,
                                   formula_members=approved.members, artifact_cache=saved.artifact)
+            if attempt.config.get("english_rendering_version"):
+                from hashlib import sha256
+                from backend.app.patent_english import english_content, translate_text
+                from backend.app.patent_synthesis_export import load_synthesis_export
+                from backend.app.synthesis_routes import stage_dependencies
+                translations = {}
+                translator = self.llm if (self.llm and self.llm.version == attempt.config["llm_version"]) else None
+
+                def transform(text):
+                    checkpoint()
+                    translated = translate_text(text, translator, saved.translation, checkpoint)
+                    if translated != text:
+                        translations[sha256(text.encode()).hexdigest()] = {
+                            "source": text, "english": translated, "status": "REQUIRES_EXPERT_REVIEW"}
+                    return translated
+
+                stages = load_synthesis_export(manifest, set(ids), self.storage, checkpoint)
+                from backend.app.patent_export_types import SynthesisExportIssue
+                try:
+                    dependencies = stage_dependencies(stages)
+                except SynthesisExportIssue as exc:
+                    # Preserve a readable draft while final export reports unresolved links.
+                    dependencies = {}
+                    payload["issues"].append({"code": exc.code, "source": exc.source})
+                payload["english_content"] = english_content(
+                    payload, transform, stages, dependencies)
+                # Also cover standalone claims/prose displayed in the editor.
+                for section in payload["sections"]:
+                    for item in section["blocks"]:
+                        if item.get("text"):
+                            transform(item["text"])
+                for claim in payload["claims"]:
+                    transform(claim["text"])
+                payload["english_translations"] = translations
             payload = saved.materialize(payload)
             requested_model = attempt.config["llm_version"]
             if settings.suggest_prose:

@@ -53,6 +53,34 @@ class CheckpointStore:
                 raise Problem("CHECKPOINT_CONTEXT_CHANGED", "Queue a new version for changed inputs", 409)
         return output
 
+    def translation(self, key, context, generate):
+        """Reuse verified text across document runs within the same project."""
+        if not key.startswith('english:'):
+            return self.artifact(key, context, generate)
+        from backend.app.patent_english import checked_translation
+        def reusable():
+            with self.worker.sessions() as db:
+                candidates = db.execute(select(DraftCheckpoint, Job.config).join(
+                    Job, Job.id == DraftCheckpoint.run_id).where(
+                    DraftCheckpoint.project_id == self.attempt.project_id,
+                    Job.project_id == self.attempt.project_id,
+                    DraftCheckpoint.block_id == key,
+                    DraftCheckpoint.run_id != self.attempt.job_id,
+                ).order_by(Job.created_at.desc()))
+                for row, config in candidates:
+                    if (row.context_hash != digest({'config': config, 'context': context})
+                            or row.output_hash != digest(row.payload)
+                            or row.payload.get('source') != context['source']
+                            or row.payload.get('provider') != context['provider']):
+                        continue
+                    try:
+                        checked_translation(context['source'], row.payload.get('english'))
+                    except Problem:
+                        continue
+                    return deepcopy(row.payload)
+            return generate()
+        return self.artifact(key, context, reusable)
+
     def materialize(self, payload):
         blocks = [{"section": section["name"], "block_id": item["id"],
                    "fact_ids": item["fact_ids"], "content_hash": digest(item)}

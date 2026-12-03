@@ -337,6 +337,29 @@ class PatentDraft(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class AutomaticApplication(Base):
+    __tablename__ = "automatic_applications"
+    __table_args__ = (UniqueConstraint("project_id", "input_hash"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id"), index=True)
+    input_hash: Mapped[str] = mapped_column(String(64))
+    source_ids: Mapped[list] = mapped_column(JSON)
+    workflow: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(30), default="PROCESSING")
+    issue: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AutomaticDraftVersion(Base):
+    __tablename__ = "automatic_draft_versions"
+
+    application_id: Mapped[UUID] = mapped_column(ForeignKey("automatic_applications.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class DraftCheckpoint(Base):
     __tablename__ = "draft_checkpoints"
     __table_args__ = (

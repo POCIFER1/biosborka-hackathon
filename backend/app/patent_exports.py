@@ -257,8 +257,10 @@ class ExportWorker(Worker):
             for source in attempt.inputs:
                 checkpoint()
                 self.storage.verify(source["storage_key"], source["sha256"], source["size"])
+            from backend.app.patent_english import stored_transform
+            transform = stored_transform(payload) if settings.language == "en" else None
             content = assemble_docx(payload, settings.language, stages=stages,
-                                    dependencies=dependencies)
+                                    dependencies=dependencies, text_transform=transform)
             for item in objects:
                 item["status"] = "RENDERED"
             report["document_completeness"] = document_object_report(objects)

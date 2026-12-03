@@ -87,6 +87,10 @@ def test_formula_set_claims_checkpoints_resume_and_export(setup, monkeypatch, pd
     formulas = [item for section in result["sections"] for item in section["blocks"]
                 if item["kind"] == "formula"]
     assert len(formulas) == 2
+    assert len(result["formula_priorities"]) == 2
+    assert {item["variant_id"] for item in result["formula_priorities"]} == {
+        item["id"] for item in variants}
+    assert all(item["risk"]["level"] == "MEDIUM" for item in result["formula_priorities"])
     assert result["claims"][1]["dependency_ids"] == ["claim-1"]
     assert result["formula_relations"][0]["relation"] == "SUBSET"
     assert client.post(path + "/resume").status_code == 409
@@ -891,7 +895,8 @@ def test_context_review_search_approval_history_and_conflicts(setup):
 
 def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
                              review_unmatched=False, knowledge_enabled=False, routes=False,
-                             branch_input=None, bridge_series=False, pdf_routes=False):
+                             branch_input=None, bridge_series=False, pdf_routes=False,
+                             complete_evidence=False):
     from rdkit import Chem
 
     client, sessions, storage = setup
@@ -962,13 +967,18 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
                                                 "columns": {"id": "id", "value": "value"}}}
         match_files["results.csv"] = {"role": "result_for_compound", "compound_namespace": "chem"}
     if draft_records:
-        assert upload(client, pid, "activity.csv", (
+        activity = (
             b"code,value,endpoint,assay,unit,protocol\nA,<=10,IC50,assay-A,uM,P-A\n"
             b"UNKNOWN,5,IC50,assay-A,uM,P-A\n"
-        )).status_code == 201
-        assert upload(client, pid, "methods.csv", (
-            b"code,procedure,analysis\nA,Procedure S,Characterization C\n"
-        )).status_code == 201
+        )
+        methods = b"code,procedure,analysis\nA,Procedure S,Characterization C\n"
+        if complete_evidence:
+            activity = (b"code,value,endpoint,assay,unit,protocol,target,method,conditions\n"
+                        b"A,2,IC50,assay-A,uM,P-A,Target,Binding,Standard conditions\n"
+                        b"B,3,IC50,assay-A,uM,P-A,Target,Binding,Standard conditions\n")
+            methods += b"B,Procedure B,Characterization B\n"
+        assert upload(client, pid, "activity.csv", activity).status_code == 201
+        assert upload(client, pid, "methods.csv", methods).status_code == 201
         parse_files["activity.csv"] = {"table": {"namespace": "chem", "columns": {
             "id": "code", "value": "value", "endpoint": "endpoint", "assay_id": "assay",
             "unit": "unit", "protocol_ref": "protocol",
@@ -976,6 +986,9 @@ def prepare_markush_analysis(setup, *, extra_record=False, draft_records=False,
         parse_files["methods.csv"] = {"table": {"namespace": "chem", "columns": {
             "id": "code", "steps": "procedure", "characterization": "analysis",
         }}}
+        if complete_evidence:
+            parse_files["activity.csv"]["table"]["columns"].update(
+                target="target", method="method", conditions="conditions")
         match_files["activity.csv"] = {"role": "result_for_compound"}
         match_files["methods.csv"] = {"role": "synthesis"}
     intake = enqueue(client, pid)["id"]
@@ -1165,6 +1178,9 @@ def test_patent_draft_worker_api_versions_and_stale_approval(setup):
     original = client.get(detail).json()
     assert original["numbering_map"] == dict(zip(sorted(compounds), [1, 2], strict=True))
     assert original["version"] == 1
+    priority, = original["formula_priorities"]
+    assert priority["fact_id"] == "formula" and priority["variant_id"] == variant
+    assert priority["risk"]["level"] == "MEDIUM"
     assert original["dataset_revision_id"] == approval.json()["dataset_revision_id"]
     assert {"code": "DRAFT_PROSE_SUGGESTION_UNAVAILABLE"} in original["issues"]
     examples = original["sections"][2]["blocks"]
@@ -1199,11 +1215,13 @@ def test_patent_draft_worker_api_versions_and_stale_approval(setup):
     assert client.get(detail, params={"version": 1}).json() == original
     assert [item["version"] for item in client.get(listing).json()] == [2]
 
-    waiting = client.post(listing, json=request | {"language": "ru"}).json()["id"]
+    assert client.post(listing, json=request | {"language": "ru"}).status_code == 422
+    waiting = client.post(listing, json=request | {"request_revision": str(uuid4())}).json()["id"]
     assert client.post(decision_url, json=decision | {
         "decision": "REQUEST_CHANGES", "expected_version": 1,
     }).status_code == 201
     assert client.get(detail).json()["status"] == "STALE"
+    assert client.get(detail).json()["formula_priorities"][0]["risk"]["level"] == "HIGH"
     assert client.patch(detail, json=edit | {"expected_version": 2}).status_code == 409
     assert client.post(listing, json=request).status_code == 409
     assert worker.run_once()
@@ -1619,3 +1637,149 @@ def test_markush_blocks_critical_approval_and_detects_source_and_fact_updates(se
     assert upload(client, pid, "series.sdf", replacement.encode()).status_code == 201
     issues = client.get(path).json()["issues"]
     assert {row["code"] for row in issues} == {"DATASET_REVIEW_CHANGED", "SOURCE_VERSION_CHANGED"}
+
+
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+def test_formula_criteria_decisions_preserve_negative_findings_and_validate_approval(setup):
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.patent_exports import ExportWorker
+
+    client, sessions, storage = setup
+    pid, aid, _, _ = prepare_markush_analysis(setup, draft_records=True)
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"/projects/{pid}/analyses/{aid}/markush",
+                      json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"/projects/{pid}/markush-variants",
+                          params={"run_id": run}).json()["variants"]
+    primary, additional = [item["id"] for item in variants]
+    validation = client.post(f"/projects/{pid}/markush-runs/{run}/validation").json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    endpoint = f"/projects/{pid}/markush-variants/{primary}/decision"
+    state_path = f"/projects/{pid}/markush-runs/{run}/validation"
+    evidence = next(iter(client.get(state_path).json()["evidence"]))
+    unknown = {"profile": "PCT", "findings": [{
+        "criterion": "enablement", "status": "UNKNOWN",
+        "rationale": "More source information is needed.", "evidence_ids": [],
+        "source_references": [],
+    }]}
+    body = {"expected_version": 0, "validation_id": validation, "reviewer_id": "expert",
+            "rationale": "Review of the fixture scope.", "decision": "REQUEST_CHANGES",
+            "additional_variant_ids": [additional], "formula_criteria": {additional: unknown}}
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 201, response.text
+    assert response.json()["criteria_reviews"][additional] == unknown
+    assert client.get(state_path).json()["active_approval_id"] is None
+    assert all(item["risk"]["level"] == "MEDIUM"
+               for item in client.get(state_path).json()["variants"])
+    assert client.post(endpoint, json=body).status_code == 409
+    unsupported_approval = body | {"expected_version": 1, "decision": "APPROVE"}
+    assert client.post(endpoint, json=unsupported_approval).json()["detail"]["code"] == (
+        "CLAIM_SUPPORT_UNRESOLVED")
+    forged = {"profile": "PCT", "findings": [{
+        "criterion": "enablement", "status": "SUPPORTED",
+        "rationale": "Invalid source reference.", "evidence_ids": [str(uuid4())],
+        "source_references": [],
+    }]}
+    rejected = client.post(endpoint, json=body | {
+        "expected_version": 1, "decision": "REJECT", "formula_criteria": {additional: forged}})
+    assert rejected.json()["detail"]["code"] == "INVALID_CRITERIA_EVIDENCE"
+    response = client.post(endpoint, json=body | {"expected_version": 1, "decision": "REJECT"})
+    assert response.status_code == 201
+    assert response.json()["criteria_reviews"][additional] == unknown
+
+    rejected_state = client.get(state_path).json()
+    assert all(item["risk"]["level"] == "HIGH" for item in rejected_state["variants"])
+
+    supported = {"profile": "PCT", "findings": [{
+        "criterion": criterion, "status": "SUPPORTED",
+        "rationale": "Checked synthetic test evidence.", "evidence_ids": [evidence],
+        "source_references": [],
+    } for criterion in ("common_structure_and_use", "written_description", "enablement")]}
+    approval = client.post(endpoint, json=body | {
+        "expected_version": 2, "decision": "APPROVE",
+        "formula_criteria": {primary: supported, additional: supported}})
+    assert approval.status_code == 201, approval.text
+    assert len(approval.json()["formula_members"]) == 2
+    assert client.get(state_path).json()["active_approval_id"] == approval.json()["id"]
+    queued = client.post(f"/projects/{pid}/drafts", json={"approval_id": approval.json()["id"]})
+    assert queued.status_code == 202
+    assert DraftWorker(sessions, storage).run_once()
+    draft_id = queued.json()["id"]
+    exported = client.post(f"/projects/{pid}/drafts/{draft_id}/exports",
+                           json={"expected_version": 1})
+    assert exported.status_code == 202, exported.text
+    assert ExportWorker(sessions, storage).run_once()
+    report = client.get(f"/runs/{exported.json()['id']}").json()["result"]
+    assert report["status"] == "PASSED", report
+    assert report["patent_criteria_reviews"] == {primary: supported, additional: supported}
+    assert report["filing_criteria_gaps"] == []
+
+
+@pytest.mark.parametrize("setup", [1048576], indirect=True)
+def test_formula_priorities_cover_all_disclosed_formulas_and_invalidate_old_green(setup):
+    from copy import deepcopy
+
+    from backend.app.db import PatentDraft
+    from backend.app.markush import MarkushWorker
+    from backend.app.markush_validation import MarkushValidationWorker
+    from backend.app.patent_drafts import DraftWorker
+    from backend.app.markush_risk import CRITERIA
+
+    client, sessions, storage = setup
+    pid, aid, _, _ = prepare_markush_analysis(setup, draft_records=True, complete_evidence=True)
+    assert AnalysisWorker(sessions, storage).run_once()
+    run = client.post(f"/projects/{pid}/analyses/{aid}/markush",
+                      json={"series_name": "test series"}).json()["id"]
+    assert MarkushWorker(sessions, storage).run_once()
+    variants = client.get(f"/projects/{pid}/markush-variants", params={"run_id": run}).json()["variants"]
+    primary, additional = [item["id"] for item in variants]
+    state_path = f"/projects/{pid}/markush-runs/{run}/validation"
+    validation = client.post(state_path).json()["id"]
+    assert MarkushValidationWorker(sessions, storage).run_once()
+    supported = {"profile": "PCT", "findings": [
+        {"criterion": criterion, "status": "SUPPORTED", "rationale": "Synthetic reviewed scope",
+         "source_references": ["Synthetic dated experimental disclosure, paragraphs 1–8"]}
+        for criterion in CRITERIA]}
+    approval = client.post(f"/projects/{pid}/markush-runs/{run}/approval-sets", json={
+        "variant_ids": [primary, additional], "expected_version": 0, "validation_id": validation,
+        "reviewer_id": "risk-test", "rationale": "Synthetic formula set checked",
+        "formula_uses": {primary: ["DESCRIPTION", "CLAIMS"], additional: ["DESCRIPTION"]},
+        "formula_criteria": {primary: supported, additional: supported},
+    })
+    assert approval.status_code == 201, approval.text
+    state = client.get(state_path).json()
+    assert [item["risk"]["level"] for item in state["variants"]] == ["LOW", "MEDIUM"]
+    queued = client.post(f"/projects/{pid}/drafts", json={
+        "approval_id": approval.json()["id"], "title": "Pyridine derivatives with binding activity"})
+    assert queued.status_code == 202, queued.text
+    assert DraftWorker(sessions, storage).run_once()
+    draft_id = queued.json()["id"]
+    path = f"/projects/{pid}/drafts/{draft_id}"
+    result = client.get(path).json()
+    priorities = result["formula_priorities"]
+    assert [item["variant_id"] for item in priorities] == [primary, additional], priorities
+    assert [item["risk"]["level"] for item in priorities] == ["LOW", "MEDIUM"], priorities
+    assert priorities[1]["uses"] == ["DESCRIPTION"]
+    assert all(item["evidence_ids"] for item in priorities)
+
+    with sessions.begin() as db:
+        row = db.get(PatentDraft, (UUID(draft_id), 1))
+        baseline = deepcopy(row.payload)
+        altered = deepcopy(baseline)
+        altered["fact_map"][priorities[0]["fact_id"]]["model"]["mapped_core_smiles"] = "CCO"
+        row.payload = altered
+    changed = client.get(path).json()["formula_priorities"]
+    assert next(item for item in changed if item["variant_id"] == primary)["risk"]["level"] == "HIGH"
+    with sessions.begin() as db:
+        db.get(PatentDraft, (UUID(draft_id), 1)).payload = baseline
+    rejected = client.post(f"/projects/{pid}/markush-variants/{primary}/decision", json={
+        "expected_version": 1, "validation_id": validation, "decision": "REJECT",
+        "reviewer_id": "risk-test", "rationale": "New conflicting information requires review",
+    })
+    assert rejected.status_code == 201
+    stale = client.get(path).json()
+    assert stale["status"] == "STALE"
+    assert all(item["risk"]["level"] == "HIGH" for item in stale["formula_priorities"])
