@@ -35,10 +35,10 @@
 ОЗУ и скорость CPU/GPU влияют на время перевода; размер модели выбирайте под
 свою машину. Внешний платный API-ключ для варианта с Ollama не требуется.
 
-Получите код ветки `integration` и перейдите в корень репозитория:
+Получите код ветки `main` и перейдите в корень репозитория:
 
 ```bash
-git clone --branch integration https://github.com/POCIFER1/biosborka-hackathon.git
+git clone --branch main https://github.com/POCIFER1/biosborka-hackathon.git
 cd biosborka-hackathon
 ```
 
