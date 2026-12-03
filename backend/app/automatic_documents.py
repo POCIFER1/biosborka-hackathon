@@ -215,7 +215,7 @@ def coverage(inventory, facts, table_settings):
     return result
 
 
-def automatic_document(inventory, config, llm, checkpoint=lambda: None):
+def automatic_document(inventory, config, llm, checkpoint=lambda: None, *, artifact_store=None):
     responses, problems = [], []
     deterministic = explicit_stages(inventory, config.auto_compound_namespace)
     structured = [fact for fact in deterministic if fact.kind == "synthesis_stage"]
@@ -231,9 +231,18 @@ def automatic_document(inventory, config, llm, checkpoint=lambda: None):
             text = "\n\n".join(piece["text"] for piece in pieces)
             for _ in range(2):
                 try:
-                    raw = llm.extract(text=text, schema=Extraction.model_json_schema(),
-                        prompt_version=PROMPT_VERSION)
-                    response = {"pieces": pieces, "json": raw, "provider_version": llm.version}
+                    def generate():
+                        raw = llm.extract(text=text, schema=Extraction.model_json_schema(),
+                            prompt_version=PROMPT_VERSION)
+                        response = {"pieces": pieces, "json": raw, "provider_version": llm.version}
+                        verified = assemble_candidates(inventory, [response], config.auto_compound_namespace)
+                        if any(item.kind == "diagnostic" for item in verified):
+                            raise ValueError("Unverified extraction")
+                        return response
+                    context = {"pieces": pieces, "provider": llm.version, "prompt": PROMPT_VERSION,
+                               "namespace": config.auto_compound_namespace}
+                    response = (artifact_store(fingerprint(context), context, generate)
+                                if artifact_store else generate())
                     verified = assemble_candidates(inventory, [response], config.auto_compound_namespace)
                     if any(item.kind == "diagnostic" for item in verified):
                         raise ValueError("Unverified extraction")

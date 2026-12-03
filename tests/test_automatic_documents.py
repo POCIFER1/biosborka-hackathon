@@ -153,6 +153,25 @@ def test_explicit_stage_headings_reuse_existing_parser_without_loading_a_model()
     assert all(r.raw["schemes"] for r in stages)
 
 
+def test_verified_extraction_windows_resume_after_interruption():
+    model = FakeDocumentExtractor()
+    saved = {}
+    def artifact(key, context, generate):
+        if key not in saved:
+            saved[key] = generate()
+            raise RuntimeError("Worker interrupted after persisting verified response")
+        return saved[key]
+
+    blob = synthesis_document()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        list(parse_original(blob, "synthesis.docx", auto_config(), model, artifact_store=artifact))
+    assert model.calls == 1
+    records = list(parse_original(blob, "synthesis.docx", auto_config(), model, artifact_store=artifact))
+    assert model.calls == 1
+    assert len([r for r in records if r.kind == "synthesis_stage"]) == 2
+    assert len([r for r in records if r.kind == "document_image"]) == 2
+
+
 def test_all_characters_of_a_long_block_are_visited_without_silent_truncation():
     from backend.app.parsing_types import Record
     source = "A" * 130

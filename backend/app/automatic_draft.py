@@ -296,12 +296,27 @@ class AutomaticDraftWorker(Worker):
             saved = db.scalar(select(AutomaticDraftVersion).filter_by(application_id=application.id)
                               .order_by(AutomaticDraftVersion.version.desc()).limit(1))
             payload = deepcopy(saved.payload)
+            sources = list(db.scalars(select(SourceFile).where(SourceFile.project_id == attempt.project_id,
+                SourceFile.id.in_([UUID(key) for key in application.source_ids])).order_by(SourceFile.original_name)))
+        cache = CheckpointStore(self, attempt)
+        if payload.get('source_document_pending'):
+            from backend.app.material_document import from_sources
+            payload = cache.artifact('$sources', {'sources': attempt.inputs},
+                                     lambda: from_sources(sources, self.storage, checkpoint=checkpoint))
+            with self.sessions.begin() as db:
+                checkpoint_row = db.scalar(select(AutomaticDraftVersion).filter_by(
+                    application_id=application.id).order_by(AutomaticDraftVersion.version.desc()).limit(1)
+                    .with_for_update())
+                if checkpoint_row.payload.get('publication') != 'PENDING' or not self.renew(attempt):
+                    raise Problem('AUTOMATIC_DRAFT_SUPERSEDED', 'Source preparation was interrupted', 409)
+                checkpoint_row.payload = {**payload, 'publication': 'PENDING'}
+        with self.sessions() as db:
+            application = db.get(AutomaticApplication, UUID(attempt.config['application_id']))
             payload['issues'] = [issue for issue in payload['issues'] if issue['code'] not in {
                 'SOURCE_TRANSLATION_REQUIRED', 'SOURCE_TRANSLATION_REVIEW_REQUIRED'}]
             if application.issue:
                 payload['issues'].append(deepcopy(application.issue))
         llm = self.llm if self.llm and self.llm.version == attempt.config['llm_version'] else None
-        cache = CheckpointStore(self, attempt)
         payload = render_available(payload, llm, checkpoint, artifact_store=cache.translation,
                                    on_status=lambda value: self.report_progress(attempt, value))
         def publish(db):

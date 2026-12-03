@@ -128,8 +128,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     sessions, storage = runtime()
     extractor = configured_extractor()
+    coordinator = AutomaticApplicationCoordinator(sessions, storage, llm=extractor)
     workers = (
-        AutomaticApplicationCoordinator(sessions, storage, llm=extractor),
         Worker(sessions, storage),
         DiscoveryWorker(sessions, storage, llm=extractor),
         ParseWorker(sessions, storage, llm=extractor),
@@ -144,8 +144,14 @@ def main() -> None:
     )
     while True:
         try:
-            worked = [worker.run_once() for worker in workers]
-            if any(worked):
+            worked = coordinator.run_once()
+            for worker in workers:
+                if worker.run_once():
+                    worked = True
+                    # Publish stage handoffs before the next, potentially slow
+                    # worker starts. Polling must reflect the actual active job.
+                    coordinator.run_once()
+            if worked:
                 continue
         except Exception:
             logger.error("Worker iteration failed")

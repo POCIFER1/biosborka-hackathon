@@ -39,6 +39,7 @@ from backend.app.parsing import enqueue_parse, record_output, record_query, requ
 from backend.app.parsing_types import ParseSettings
 from backend.app.patent_drafts import edit_draft, enqueue_draft, get_draft, list_drafts
 from backend.app.patent_docx import DOCX_MEDIA_TYPE
+from backend.app.document_export import DocumentFormat, PDF_MEDIA_TYPE, document_response
 from backend.app.patent_export_types import ExportAcceptance, ExportRequest
 from backend.app.patent_exports import (
     accept_export, enqueue_export, export_job, read_export, report_output,
@@ -595,8 +596,10 @@ def create_app(
         with sessions() as db:
             return get_draft(db, project_id, draft_id, version)
 
-    @app.get(drafts_path + "/{draft_id}/preview-document", response_class=Response)
-    def automatic_preview_document(project_id: UUID, draft_id: UUID, version: int = Query(ge=1)):
+    @app.get(drafts_path + "/{draft_id}/preview-document", response_class=Response,
+             responses={200: {"content": {DOCX_MEDIA_TYPE: {}, PDF_MEDIA_TYPE: {}}}})
+    def automatic_preview_document(project_id: UUID, draft_id: UUID, version: int = Query(ge=1),
+                                   format: DocumentFormat = "docx"):
         from backend.app.automatic_applications import application_row, get_automatic_draft
         from backend.app.patent_docx import assemble_docx
         from backend.app.patent_english import stored_transform
@@ -608,10 +611,7 @@ def create_app(
             content = assemble_available(payload)
         else:
             content = assemble_docx(payload, "en", text_transform=stored_transform(payload))
-        return Response(content, media_type=DOCX_MEDIA_TYPE, headers={
-            "Content-Disposition": f'attachment; filename="automatic-draft-{draft_id}-v{version}.docx"',
-            "Cache-Control": "no-store",
-        })
+        return document_response(content, f"automatic-draft-{draft_id}-v{version}", format)
 
     @app.patch(drafts_path + "/{draft_id}", status_code=201)
     def revise_draft(project_id: UUID, draft_id: UUID, body: DraftEdit):
@@ -641,14 +641,12 @@ def create_app(
             return accept_export(db, storage, project_id, draft_id, validation_id, body)
 
     @app.get(export_path + "/document", response_class=Response,
-             responses={200: {"content": {DOCX_MEDIA_TYPE: {}}}})
-    def download_docx(project_id: UUID, draft_id: UUID, validation_id: UUID):
+             responses={200: {"content": {DOCX_MEDIA_TYPE: {}, PDF_MEDIA_TYPE: {}}}})
+    def download_document(project_id: UUID, draft_id: UUID, validation_id: UUID,
+                          format: DocumentFormat = "docx"):
         with sessions() as db:
             content, version = read_export(db, storage, project_id, draft_id, validation_id)
-        return Response(content, media_type=DOCX_MEDIA_TYPE, headers={
-            "Content-Disposition": f'attachment; filename="patent-{draft_id}-v{version}.docx"',
-            "Cache-Control": "no-store",
-        })
+        return document_response(content, f"patent-{draft_id}-v{version}", format)
 
     @app.get("/projects/{project_id}/issues")
     def issues(project_id: UUID):

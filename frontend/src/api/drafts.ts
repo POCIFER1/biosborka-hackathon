@@ -1,5 +1,6 @@
 import { request, requestResponse, type Run, type AutomaticApplication } from './client'
 import type { FormulaRisk } from './formulaRisk'
+import { documentMediaTypes, type DocumentFormat } from './documentFormats'
 
 export type DraftSummary = {
   id: string
@@ -95,9 +96,9 @@ export const drafts = {
     request<{ run_id: string; status: string }>(path(project) + `/${id}/resume`, { method: 'POST' }),
   regenerate: (project: string, id: string, block: string, body: { expected_version: number; editor_id: string; rationale: string }) =>
     request<Draft>(path(project) + `/${id}/blocks/${encodeURIComponent(block)}/regenerate`, jsonBody(body)),
-  previewDocument: async (project: string, id: string, version: number) => {
-    const response = await requestResponse(path(project) + `/${id}/preview-document?version=${version}`)
-    if (response.headers.get('content-type')?.split(';')[0] !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') throw new Error('Сервер вернул файл неожиданного формата.')
+  previewDocument: async (project: string, id: string, version: number, format: DocumentFormat = 'docx') => {
+    const response = await requestResponse(path(project) + `/${id}/preview-document?version=${version}&format=${format}`)
+    if (response.headers.get('content-type')?.split(';')[0] !== documentMediaTypes[format]) throw new Error('Сервер вернул файл неожиданного формата.')
     const blob = await response.blob()
     if (!blob.size) throw new Error('Сервер вернул пустой документ.')
     return blob

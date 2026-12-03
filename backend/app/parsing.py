@@ -28,7 +28,7 @@ IMPLEMENTATION = "parse-v8"
 
 def parse_original(
     blob: bytes, name: str, config: FileSettings, llm: LLMPort | None = None,
-    *, checkpoint=lambda: None,
+    *, checkpoint=lambda: None, artifact_store=None,
 ) -> Iterator[Record]:
     suffix = PurePosixPath(name).suffix.lower()
     try:
@@ -36,7 +36,7 @@ def parse_original(
             from backend.app.automatic_documents import automatic_document, bind_protocols
             inventory = list(parse_document(blob, suffix, False, None))
             yield from inventory
-            facts = list(automatic_document(inventory, config, llm, checkpoint))
+            facts = list(automatic_document(inventory, config, llm, checkpoint, artifact_store=artifact_store))
             protocols = bind_protocols(inventory, facts, config.document_result_tables)
             if suffix == ".docx" and config.document_result_tables:
                 for record in document_results(blob, config.document_result_tables):
@@ -158,6 +158,13 @@ class ParseWorker(Worker):
             config = ParseSettings.model_validate(attempt.config["settings"])
             expected = attempt.config["extractor_version"]
             llm = self.llm if expected is not None else None
+            automatic = attempt.config.get("automatic", {})
+            # Unresolved discovery inputs cannot be matched yet. Preserve their
+            # complete inventory, but leave candidate extraction to the reviewed
+            # interpretation instead of blocking the source-backed document.
+            if automatic.get("discovery_run_id") and automatic.get("matching") is None:
+                llm = None
+                expected = None
             if expected is not None and (llm is None or llm.version != expected):
                 if config.defaults.extract_facts or any(s.extract_facts for s in config.files.values()):
                     raise Problem("EXTRACTOR_VERSION_UNAVAILABLE", "Requested extractor is unavailable",
@@ -170,7 +177,9 @@ class ParseWorker(Worker):
                 )).all())
             if len(names) != len(ids):
                 raise Problem("SOURCE_NOT_FOUND", "Verified source unavailable", 500, stage=STAGE)
-            for original, source_id in zip(attempt.inputs, ids, strict=True):
+            from backend.app.draft_checkpoints import CheckpointStore
+            cache = CheckpointStore(self, attempt)
+            for source_number, (original, source_id) in enumerate(zip(attempt.inputs, ids, strict=True)):
                 if not self.renew(attempt):
                     return True
                 name = names[source_id]
@@ -183,6 +192,8 @@ class ParseWorker(Worker):
                         raise Problem("PARSE_LEASE_LOST", "Parse attempt expired", 409, stage=STAGE)
                 for record in parse_original(
                     content, name, config.files.get(name, config.defaults), llm, checkpoint=checkpoint,
+                    artifact_store=lambda key, context, generate: cache.artifact(
+                        f"parse:{source_id}:{key}", context, generate),
                 ):
                     records.append(record)
                     if monotonic() >= renew_at:
@@ -190,6 +201,11 @@ class ParseWorker(Worker):
                             return True
                         renew_at = monotonic() + self.lease.total_seconds() / 4
                 parsed.append((source_id, records))
+                with self.sessions.begin() as db:
+                    db.execute(update(Job).where(*self.active(attempt)).values(result={"progress": {
+                        "unit": "files", "total": len(ids), "processed": source_number + 1,
+                        "included": source_number + 1,
+                    }}))
         except Problem as exc:
             self.finish(attempt, None, Problem(exc.code, str(exc), exc.status, stage=STAGE))
             return True

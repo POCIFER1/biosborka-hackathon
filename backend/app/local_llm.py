@@ -83,15 +83,17 @@ class OllamaExtractor:
             messages[0]['content'] += ' /no_think'
             messages.append({'role': 'assistant', 'content': '<think>\n\n</think>\n\n'})
         started = time.monotonic()
-        if prompt_version == ENGLISH_VERSION:
-            logger.info('Translating source passage (%s characters)', len(text))
+        operation = ('Translation' if prompt_version == ENGLISH_VERSION else
+                     'Source extraction' if prompt_version == AUTO_VERSION else None)
+        if operation:
+            logger.info('%s request (%s characters)', operation, len(text))
         payload = _ollama_post(self.port, "/api/chat", {
             "model": self.model, "stream": False, "think": prompt_version not in {AUTO_VERSION, ENGLISH_VERSION}, "format": schema,
             "options": options,
             "messages": messages,
         }, timeout=timeout)
-        if prompt_version == ENGLISH_VERSION:
-            logger.info('Translation response: %.1f seconds, %s tokens, %s',
+        if operation:
+            logger.info('%s response: %.1f seconds, %s tokens, %s', operation,
                         time.monotonic() - started, payload.get('eval_count'), payload.get('done_reason'))
         if payload.get("done") is not True or payload.get("done_reason") != "stop":
             raise ValueError("Local extractor response was incomplete")

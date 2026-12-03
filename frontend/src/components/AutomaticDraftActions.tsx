@@ -31,7 +31,7 @@ export default function AutomaticDraftActions({ projectId, draft, onRefresh, onT
     {automatic.status === 'FAILED' && <p role="alert">Автоматическая обработка остановилась. Текущий черновик и оригиналы сохранены.</p>}
     {automatic.issue && <p>{issues[automatic.issue.code] ?? automatic.issue.message ?? 'Проверьте исходные материалы и повторите обработку.'}</p>}
     <div className="hero-actions">
-      <DraftDownloadButton projectId={projectId} draft={draft} disabled={busy} label="Скачать заявку DOCX" />
+      <DraftDownloadButton projectId={projectId} draft={draft} disabled={busy} />
       <button type="button" className="secondary-button" onClick={onTasks}><ListChecks aria-hidden="true" />Открыть задачи проверки</button>
       {automatic.status === 'FAILED' && <button type="button" className="text-button" disabled={busy} onClick={() => void retry()}>Повторить автоматическую обработку</button>}
     </div>

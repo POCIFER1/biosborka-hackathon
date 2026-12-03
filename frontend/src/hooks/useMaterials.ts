@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { readMaterialSelection, saveMaterialSelection, selectedMaterials } from '../api/materialSelection'
 import { api, type SourceFile } from '../api/client'
+import type { DocumentFormat } from '../api/documentFormats'
 
 const allowedExtensions = new Set(['sdf', 'csv', 'xlsx', 'docx', 'pdf', 'txt'])
 
@@ -12,6 +13,10 @@ export function useMaterials(activeProjectId?: string) {
   const [message, setMessage] = useState('')
   const [loadError, setLoadError] = useState(false)
   const [automaticDraftId, setAutomaticDraftId] = useState<string>()
+  const [documentFormat, setDocumentFormat] = useState<DocumentFormat>(() => {
+    try { return localStorage.getItem(`patentflow.document-format.${activeProjectId}`) === 'pdf' ? 'pdf' : 'docx' }
+    catch { return 'docx' }
+  })
   const projectId = useRef(activeProjectId)
   const locked = useRef(false)
 
@@ -87,10 +92,12 @@ export function useMaterials(activeProjectId?: string) {
     }
   }
 
-  async function generateDocument() {
+  async function generateDocument(format: DocumentFormat = 'docx') {
     if (locked.current || !projectId.current || selectionError || loadError) return
     locked.current = true; setBusy(true); setMessage('Формирование документа…')
     try {
+      setDocumentFormat(format)
+      localStorage.setItem(`patentflow.document-format.${projectId.current}`, format)
       const selected = selectedMaterials(files.filter((file) => !file.archived), excludedNames)
       if (!selected.length) throw new Error('Выберите документы для формирования заявки.')
       const application = await api.automaticStart(projectId.current, selected.map((file) => file.id))
@@ -133,7 +140,7 @@ export function useMaterials(activeProjectId?: string) {
   return {
     files: active, archivedFiles: files.filter((file) => file.archived), projectId: activeProjectId,
     automaticDraftId,
-    busy, message, loadError, selectionError, refresh, upload, archive, generateDocument,
+    busy, message, loadError, selectionError, refresh, upload, archive, generateDocument, documentFormat,
     selectedFiles,
     selectAll: () => updateSelection([]),
     clearSelection: () => updateSelection([...new Set(files.map((file) => file.original_name))]),

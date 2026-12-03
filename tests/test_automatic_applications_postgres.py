@@ -85,6 +85,56 @@ def test_processing_batch_is_private_until_the_final_document_is_published(setup
         assert db.scalar(select(func.count()).select_from(PatentDraft)) == 0
 
 
+def test_start_queues_work_without_parsing_sources_in_the_request(setup, monkeypatch):
+    from backend.app import material_document
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Document assembly must run in the background worker')
+    with monkeypatch.context() as patch:
+        patch.setattr(material_document, 'from_sources', forbidden)
+        pid, started = start(setup)
+    state = drain(setup, pid, started['id'])
+    assert state['document_ready']
+
+
+def test_pdf_download_keeps_version_and_project_gates(setup, monkeypatch):
+    from backend.app import document_export
+
+    client, _, _ = setup
+    pid, started = start(setup)
+    path = f"/projects/{pid}/drafts/{started['id']}/preview-document"
+    received = []
+    original_convert = document_export.convert_pdf
+
+    def convert(content):
+        received.append(Document(BytesIO(content)))
+        return b"%PDF-test-conversion"
+
+    monkeypatch.setattr(document_export, "convert_pdf", convert)
+    assert client.get(path, params={"version": 1, "format": "pdf"}).status_code == 409
+    assert not received
+    drain(setup, pid, started['id'])
+    docx = client.get(path, params={"version": 1})
+    pdf = client.get(path, params={"version": 1, "format": "pdf"})
+    assert pdf.status_code == 200
+    assert pdf.content == b"%PDF-test-conversion"
+    assert pdf.headers['content-type'] == 'application/pdf'
+    assert pdf.headers['cache-control'] == 'no-store'
+    assert pdf.headers['content-disposition'].endswith('-v1.pdf"')
+    assert [p.text for p in received[0].paragraphs] == [
+        p.text for p in Document(BytesIO(docx.content)).paragraphs]
+    assert client.get(path, params={"version": 999, "format": "pdf"}).status_code == 404
+    other = project(client)
+    assert client.get(path.replace(pid, other), params={"version": 1, "format": "pdf"}).status_code == 404
+    assert client.get(path, params={"version": 1, "format": "html"}).status_code == 422
+    assert len(received) == 1
+    monkeypatch.setattr(document_export, "convert_pdf", original_convert)
+    monkeypatch.setenv("CHIMRAR_LIBREOFFICE_PATH", "/missing/patentflow-soffice")
+    unavailable = client.get(path, params={"version": 1, "format": "pdf"})
+    assert unavailable.status_code == 503
+    assert unavailable.json()['detail']['code'] == 'PDF_CONVERTER_UNAVAILABLE'
+    assert client.get(path, params={"version": 1, "format": "docx"}).status_code == 200
+
+
 def test_configuring_model_starts_new_source_processing_instead_of_reusing_unassisted_draft(setup):
     from backend.app.api import create_app
     from fastapi.testclient import TestClient
@@ -214,6 +264,33 @@ def test_document_only_batch_keeps_preview_and_requests_structures_without_inven
     assert client.get(f"/projects/{pid}/drafts/{started['id']}/preview-document?version=1").status_code == 200
 
 
+def test_unresolved_discovery_preserves_inventory_without_blocking_on_extraction(setup):
+    from backend.app.db import Evidence, ExtractedRecord, Job
+    from test_automatic_documents import synthesis_document, FIRST, FakeDocumentExtractor
+    client, sessions, storage = setup
+    pid, started = start(setup, [*ambiguous_sources(), ("synthesis.docx", synthesis_document())])
+    model = FakeDocumentExtractor()
+    coordinator = AutomaticApplicationCoordinator(sessions, storage, llm=model)
+    assert Worker(sessions, storage).run_once()
+    assert coordinator.run_once()
+    assert DiscoveryWorker(sessions, storage, llm=model).run_once()
+    state = client.get(f"/projects/{pid}/automatic-applications/{started['id']}").json()
+    assert state['processing']['stage'] == 'parse'
+    assert ParseWorker(sessions, storage, llm=model).run_once()
+    assert model.calls == 0
+    with sessions() as db:
+        parsed = db.scalar(select(Job).filter_by(project_id=UUID(pid), stage='parse'))
+        assert parsed.status == 'SUCCEEDED'
+        passages = db.scalars(select(Evidence.raw_excerpt).join(ExtractedRecord,
+            ExtractedRecord.evidence_id == Evidence.id).where(ExtractedRecord.run_id == parsed.id)).all()
+        assert FIRST in passages
+        assert any(row['status'] in {'PARSED', 'PARTIAL'} for row in parsed.result['sources'])
+    assert coordinator.run_once()
+    assert AutomaticDraftWorker(sessions, storage, llm=None).run_once()
+    complete = client.get(f"/projects/{pid}/automatic-applications/{started['id']}").json()
+    assert complete['document_ready'] and complete['version'] == 1
+
+
 def test_missing_translation_model_keeps_substantive_document_and_records_tasks(setup):
     client, _, _ = setup
     pid, started = start(setup, [("compounds.sdf", structures()), ("methods.txt", "Методика: материал 10 mg.".encode())])
@@ -298,7 +375,7 @@ def test_checkpoints_resume_without_exposing_intermediate_document_versions(setu
     partial = client.get(path).json()
     assert partial['version'] == 1 and not partial['automatic']['document_ready']
     assert partial['automatic']['processing']['state'] == 'RUNNING'
-    assert partial['automatic']['processing']['progress']['processed'] == 5
+    assert partial['automatic']['processing']['progress']['processed'] == 6
     assert partial['automatic']['processing']['progress']['total'] == 12
     assert client.get(path + '/preview-document?version=1').status_code == 200
     assert client.get(path + '/preview-document?version=2').status_code == 409
@@ -308,7 +385,7 @@ def test_checkpoints_resume_without_exposing_intermediate_document_versions(setu
         job.lease_until -= timedelta(minutes=3)
     paused = client.get(f"/projects/{pid}/automatic-applications/{started['id']}").json()
     assert paused['processing']['state'] == 'PAUSED' and not paused['document_ready']
-    assert paused['processing']['progress']['processed'] == 5
+    assert paused['processing']['progress']['processed'] == 6
     resumed = Translation()
     assert AutomaticDraftWorker(sessions, storage, llm=resumed).run_once()
     assert resumed.calls == 6

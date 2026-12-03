@@ -1,4 +1,5 @@
 import { request, requestResponse, type Run } from './client'
+import { documentMediaTypes, type DocumentFormat } from './documentFormats'
 
 export type ExportSettings = {
   expected_version: number
@@ -36,10 +37,10 @@ export const exportsApi = {
     request<ExportReport>(path(project, draft) + '/' + validation, { signal }),
   accept: (project: string, draft: string, validation: string, body: { reviewer_id: string; rationale: string }) =>
     request<ExportReport>(path(project, draft) + `/${validation}/acceptance`, post(body)),
-  document: async (project: string, draft: string, validation: string) => {
-    const response = await requestResponse(path(project, draft) + `/${validation}/document`)
+  document: async (project: string, draft: string, validation: string, format: DocumentFormat = 'docx') => {
+    const response = await requestResponse(path(project, draft) + `/${validation}/document?format=${format}`)
     const type = response.headers.get('content-type')?.split(';')[0]
-    if (type !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+    if (type !== documentMediaTypes[format]) {
       throw new Error('Сервер вернул файл неожиданного формата.')
     }
     const blob = await response.blob()

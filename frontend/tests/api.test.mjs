@@ -121,9 +121,29 @@ test('automatic draft download requests the exact version and rejects an unexpec
   }
   try {
     assert.ok((await drafts.previewDocument('p', 'draft', 3)).size > 0)
-    assert.equal(paths[0], '/api/projects/p/drafts/draft/preview-document?version=3')
+    assert.equal(paths[0], '/api/projects/p/drafts/draft/preview-document?version=3&format=docx')
     valid = false
     await assert.rejects(() => drafts.previewDocument('p', 'draft', 3), /формата/)
+  } finally { globalThis.fetch = previous }
+})
+
+test('PDF downloads pin the same version and reject a DOCX response', async () => {
+  const previous = globalThis.fetch
+  const paths = []
+  let type = 'application/pdf'
+  globalThis.fetch = async (path) => {
+    paths.push(path)
+    return new Response('%PDF-test', { headers: { 'Content-Type': type } })
+  }
+  try {
+    assert.ok((await drafts.previewDocument('p', 'draft', 7, 'pdf')).size > 0)
+    assert.equal(paths[0], '/api/projects/p/drafts/draft/preview-document?version=7&format=pdf')
+    const { exportsApi } = await import(await moduleUrl('exports'))
+    assert.ok((await exportsApi.document('p', 'draft', 'checked', 'pdf')).size > 0)
+    assert.equal(paths[1], '/api/projects/p/drafts/draft/exports/checked/document?format=pdf')
+    type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    await assert.rejects(() => drafts.previewDocument('p', 'draft', 7, 'pdf'), /формата/)
+    await assert.rejects(() => exportsApi.document('p', 'draft', 'checked', 'pdf'), /формата/)
   } finally { globalThis.fetch = previous }
 })
 

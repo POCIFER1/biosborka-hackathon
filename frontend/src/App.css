@@ -328,6 +328,14 @@
 /* Shared actions on the materials and draft screens. */
 .material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
 .material-actions > button { min-width: 240px; }
+.document-format-dialog { width: min(520px, calc(100vw - 32px)); padding: 28px; border: 1px solid var(--line-strong); border-radius: 16px; color: var(--text); background: #fff; box-shadow: 0 24px 80px #10214233; }
+.document-format-dialog::backdrop { background: #10214266; }
+.document-format-dialog h2 { font-size: 22px; }
+.document-format-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 24px; }
+.document-format-options .secondary-button { padding: 20px 12px; align-items: flex-start; text-align: left; }
+.document-format-options span { display: grid; gap: 8px; }
+.document-format-options small { font-size: 12px; font-weight: 400; color: #64748b; }
+@media (max-width: 480px) { .document-format-options { grid-template-columns: 1fr; } }
 .button-system .action-error { flex-basis: 100%; margin: 0; color: #b42318; font-size: 14px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
 .section-heading h2 { margin: 0; }

@@ -3,6 +3,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, type Run } from '../api/client'
 import { exportsApi, canAcceptExport, type ExportReport, type ExportSettings } from '../api/exports'
 import type { Draft } from '../api/drafts'
+import type { DocumentFormat } from '../api/documentFormats'
+import DocumentFormatButton from './DocumentFormatButton'
 
 export default function DraftExport({ projectId, draft, onStale }: {
   projectId: string; draft: Draft; onStale: () => void
@@ -95,13 +97,13 @@ export default function DraftExport({ projectId, draft, onStale }: {
       setMessage('Принятие документа сохранено.')
     })
   }
-  async function download() {
+  async function download(format: DocumentFormat) {
     await act(async () => {
-      const blob = await exportsApi.document(projectId, draft.id, validationId)
+      const blob = await exportsApi.document(projectId, draft.id, validationId, format)
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = `patent-${draft.id}-v${draft.version}.docx`
+      anchor.download = `patent-${draft.id}-v${draft.version}.${format}`
       document.body.append(anchor)
       anchor.click()
       anchor.remove()
@@ -112,7 +114,7 @@ export default function DraftExport({ projectId, draft, onStale }: {
 
   return (
     <section className="panel content-stack">
-      <h2>Проверка и экспорт DOCX</h2>
+      <h2>Проверка и экспорт документа</h2>
       <p>Проверяется версия {draft.version}. После успешной проверки требуется экспертное принятие.</p>
       <details><summary>Предыдущие проверки этой версии</summary>
         <button type="button" className="text-button" disabled={busy} onClick={() => void act(async () => {
@@ -137,7 +139,7 @@ export default function DraftExport({ projectId, draft, onStale }: {
             <option value="PCT">PCT</option><option value="EPO">EPO</option><option value="US">US</option>
           </select>
         </label>
-        <button type="button" className="primary-button" onClick={() => void create()}>Проверить и собрать DOCX</button>
+        <button type="button" className="primary-button" onClick={() => void create()}>Проверить и собрать документ</button>
       </fieldset>
       {message && <p role="status">{message}</p>}
       {validationId && <button type="button" className="text-button" disabled={busy} onClick={() => { setReport(null); setRevision((value) => value + 1) }}>Обновить отчёт</button>}
@@ -160,7 +162,7 @@ export default function DraftExport({ projectId, draft, onStale }: {
         <p>Принял {report.acceptance.reviewer_id} · {new Date(report.acceptance.created_at).toLocaleString('ru-RU')}</p>
         <p>{report.acceptance.rationale}</p>
       </>}
-      <button type="button" className="secondary-button" disabled={busy || !current || !passed || !report?.acceptance} onClick={() => void download()}>Скачать DOCX</button>
+      <DocumentFormatButton className="secondary-button" disabled={busy || !current || !passed || !report?.acceptance} onSelect={(format) => void download(format)}>Скачать документ</DocumentFormatButton>
     </section>
   )
 }

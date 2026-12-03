@@ -12,6 +12,7 @@ import {
   FilePlus2,
 } from 'lucide-react'
 import AppHeader from './components/AppHeader'
+import DocumentFormatButton from './components/DocumentFormatButton'
 import WorkspaceTools from './components/WorkspaceTools'
 import Sidebar from './components/Sidebar'
 import { pageTitle } from './data/navigation'
@@ -400,10 +401,10 @@ function MaterialsUploadView({ materials, application, processing, preparation, 
         </div>
         {message && <p className="upload-message" role="status" style={{ whiteSpace: 'pre-line' }}>{message}</p>}
         <div className="material-actions">
-          <button type="button" className="primary-button" disabled={busy || generating || loadError || selectionError || !selectedFiles.length} onClick={() => void materials.generateDocument()}>
+          <DocumentFormatButton disabled={busy || generating || loadError || selectionError || !selectedFiles.length} onSelect={(format) => void materials.generateDocument(format)}>
             <FilePlus2 aria-hidden="true" />{busy || generating ? 'Обработка…' : 'Сформировать документ'}
-          </button>
-          <DraftDownloadButton projectId={materials.projectId} draft={draft} disabled={!canDownload || busy} />
+          </DocumentFormatButton>
+          <DraftDownloadButton projectId={materials.projectId} draft={draft} disabled={!canDownload || busy} format={materials.documentFormat} />
         </div>
         {loadError && <button type="button" className="secondary-button" disabled={busy} onClick={() => void refresh()}>Повторить подключение</button>}
       </section>

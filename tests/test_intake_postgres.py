@@ -1379,6 +1379,7 @@ def test_patent_export_after_review_keeps_version_and_provenance(setup, monkeypa
     }]
     assert checked["acceptance"] is None
     assert client.get(f"{export}/document").json()["detail"]["code"] == "EXPORT_ACCEPTANCE_REQUIRED"
+    assert client.get(f"{export}/document?format=pdf").json()["detail"]["code"] == "EXPORT_ACCEPTANCE_REQUIRED"
     other = project(client)
     assert client.get(export.replace(pid, other)).status_code == 404
     accepted = client.post(f"{export}/acceptance", json=review)
@@ -1390,6 +1391,18 @@ def test_patent_export_after_review_keeps_version_and_provenance(setup, monkeypa
     assert downloaded.status_code == 200, downloaded.text
     assert downloaded.headers["content-disposition"].endswith('-v3.docx"')
     assert sha256(downloaded.content).hexdigest() == report["docx"]["sha256"]
+    from backend.app import document_export
+    with monkeypatch.context() as patch:
+        def convert_checked_document(content):
+            assert sha256(content).hexdigest() == report["docx"]["sha256"]
+            return b"%PDF-checked-version"
+        patch.setattr(document_export, "convert_pdf", convert_checked_document)
+        converted = client.get(f"{export}/document?format=pdf")
+        assert converted.status_code == 200
+        assert converted.content == b"%PDF-checked-version"
+        assert converted.headers["content-type"] == "application/pdf"
+        assert converted.headers["content-disposition"].endswith('-v3.pdf"')
+        assert client.get(f"{export.replace(pid, other)}/document?format=pdf").status_code == 404
     doc = Document(BytesIO(downloaded.content))
     assert len(doc.inline_shapes) == 5
     assert [entry["stage_label"] for entry in report["verified_synthesis"]] == [

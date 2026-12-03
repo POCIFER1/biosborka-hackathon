@@ -17,7 +17,7 @@ export default function MaterialDocument({ draft, message, application, pending,
     {paused ? <p role="alert">Обработка приостановлена. Перезапустите локальное приложение, чтобы продолжить. Уже обработанные данные сохранены.</p>
       : <><progress aria-label="Обработка документов" value={progress?.total ? progress.processed : undefined} max={progress?.total || 100} />
         <p role="status">{processing?.state === 'QUEUED' ? 'Заявка ожидает обработки.' : stages[processing?.stage ?? ''] ?? 'Обрабатываем документы и формируем итоговую заявку.'}</p></>}
-    {progress && progress.total > 0 && <p>Обработано фрагментов источников: {progress.processed} из {progress.total}.</p>}
+    {progress && progress.total > 0 && <p>Обработано {processing?.stage === 'parse' ? 'файлов' : 'фрагментов источников'}: {progress.processed} из {progress.total}.</p>}
     <p className="muted">После завершения здесь появятся документ и замечания по недостающим или противоречивым данным.</p>
   </section>
   if (!draft) return <p role="status">{message}</p>

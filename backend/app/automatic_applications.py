@@ -112,8 +112,9 @@ def start_application(sessions, storage, project_id, source_ids, *, extractor_ve
             workflow={"phase": "intake", "intake_id": str(intake.id)}, status="PROCESSING")
         db.add(item)
         db.flush()
-        from backend.app.material_document import from_sources
-        begin_document_version(db, item, from_sources(sources, storage))
+        # A 202 response only pins the sources. Parsing and document assembly
+        # belong to the resumable worker, outside this project lock/request.
+        begin_document_version(db, item, {**preliminary_payload(sources), 'source_document_pending': True})
         db.flush()
         return application_output(db, item)
 
@@ -149,6 +150,10 @@ def processing_output(db, row):
         ids = [row.workflow[f'{phase}_id']]
     if row.workflow.get('fallback_render_id'):
         phase, ids = 'render', [row.workflow['fallback_render_id']]
+    elif phase == 'discovery' and ids:
+        discovery = db.get(Job, UUID(ids[0]))
+        if discovery and discovery.status == 'SUCCEEDED' and (discovery.result or {}).get('parse_run_id'):
+            phase, ids = 'parse', [discovery.result['parse_run_id']]
     jobs = list(db.execute(select(Job.status, Job.lease_until, Job.result['progress'].label('progress')).where(
         Job.project_id == row.project_id, Job.id.in_([UUID(value) for value in ids]))))
     now = db.scalar(select(func.clock_timestamp()))

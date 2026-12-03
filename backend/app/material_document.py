@@ -75,7 +75,7 @@ def render_available(payload, llm=None, checkpoint=lambda: None, *, artifact_sto
         translations[key] = {'source': text, 'english': value}
         return value
 
-    # Publish completed source passages while the remaining translation proceeds.
+    # Track progress privately; publish only the final assembled document.
     from backend.app.patent_docx import Text, Grid, document_content
     from base64 import b64encode
     source_texts = [item['text'] for section in result['sections'] for block in section['blocks']
@@ -121,7 +121,7 @@ def render_available(payload, llm=None, checkpoint=lambda: None, *, artifact_sto
         if on_progress and translated >= published + 5:
             on_progress(deepcopy(result))
             published = translated
-        if on_status and (processed >= reported + 5 or processed == len(source_texts) and processed != reported):
+        if on_status and processed != reported:
             on_status({'total': len(source_texts), 'processed': processed, 'included': translated})
             reported = processed
     result['english_content'] = [item for item in result['english_content']
@@ -163,7 +163,7 @@ def assemble_available(payload):
     return stream.getvalue()
 
 
-def from_sources(sources, storage):
+def from_sources(sources, storage, *, checkpoint=lambda: None):
     """Build useful content immediately, independently of optional analysis jobs."""
     from backend.app.automatic_draft import generic_candidate
     from backend.app.parsing import parse_original
@@ -173,17 +173,19 @@ def from_sources(sources, storage):
 
     blobs, issues = [], []
     for source in sources:
+        checkpoint()
         try:
             blobs.append((source, storage.read(source.storage_key, source.sha256, source.size)))
         except (Problem, OSError) as error:
             issues.append({'code': 'SOURCE_READ_FAILED', 'source_file_id': str(source.id), 'message': str(error)})
     try:
-        plan = infer_plan([(source.original_name, blob) for source, blob in blobs])
+        plan = infer_plan([(source.original_name, blob) for source, blob in blobs], checkpoint)
     except Exception:
         plan = {'parsing': {'files': {}}, 'issues': [{'code': 'SOURCE_INTERPRETATION_REQUIRED'}]}
     issues.extend(plan['issues'])
     compounds, records, passages, index = [], [], [], {}
     for number, (source, blob) in enumerate(blobs, 1):
+        checkpoint()
         try:
             config = FileSettings.model_validate(plan['parsing']['files'].get(source.original_name, {}))
             config = config.model_copy(update={'auto_extract': False, 'extract_facts': False})
@@ -230,4 +232,5 @@ def from_sources(sources, storage):
     payload = generic_candidate(sources, {'compounds': compounds, 'observations': observations}, [], {})
     next(section['blocks'] for section in payload['sections'] if section['name'] == 'EXAMPLES').extend(passages)
     payload['issues'].extend(issues)
-    return render_available(payload)
+    checkpoint()
+    return render_available(payload, checkpoint=checkpoint)
